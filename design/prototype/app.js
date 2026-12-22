@@ -67,6 +67,8 @@ const plain = n => parts(n).name;
 // Sample only: the real app checks which halves of the GPO are enabled instead of trusting the name.
 const scopeOf = n => { const x = parts(n).pre.slice(0, -1), p = S.profile.scope; return Object.keys(p).find(k => p[k] === x) || 'both'; };
 
+// Raise this whenever saved sample data changes in a way older sessions can't use.
+const SHAPE = 1;
 let S;
 const seed = () => {
   const cp = (ous, src, ticket, o) => ous.forEach(u => u.links.slice().forEach(l => { if (plain(l.name) !== src || l.kind !== 'prod') return;
@@ -93,7 +95,7 @@ const seed = () => {
     git: { on: true, url: 'https://git.example.com/it/gpo-approvals.git', branch: 'main' },
     reviews: [{ ticket: 'CHG0041822', state: 'Approved', by: 'EXAMPLE\\admin2', items: { 'Sales Desktop': 1, 'Mapped Drives': 1 } }, { ticket: 'CHG0041955', state: 'Waiting', items: { 'Marketing Apps': 1, 'Workstation Security': 1 } }],
     drift: [{ name: 'Office Lock Screen-20240820', what: '“Screen saver timeout” is 900 seconds. The approved value is 600.', at: +day(-1) }],
-    page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
+    shape: SHAPE, page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
   };
 };
 S = seed();
@@ -598,10 +600,15 @@ function draw() {
   $('#who').textContent = 'Running as ' + ME + ' on DC01.example.com';
   const at = { workspace: 'workspaces', compare: 'gpos', ready: 'gpos' }[S.page] || S.page;
   $('#nav').replaceChildren(...NAV.map(([id, t]) => h('a', { href: '#', 'aria-current': at === id && 'page', onclick: e => { e.preventDefault(); go(id, id === 'build' && S.build.step === 3 ? { build: { step: 1, source: 'sales', ticket: 'CHG0042007' } } : {}); } }, t)), h('p', null, 'Prototype with sample data. Nothing touches a real domain.'));
-  $('#main').replaceChildren(...views[S.page]().flat(3).filter(x => x));
+  let body;
+  try { body = views[S.page]().flat(3).filter(x => x); }
+  catch (e) { console.error(e); body = [h('h1', null, 'This screen couldn’t load'), h('p', null, 'The sample data may be out of date. Resetting clears what you clicked so far.'), btn('Reset sample data', () => { S = {}; location.reload(); }, 'main'), h('p.small.dim', null, String(e.message))]; }
+  $('#main').replaceChildren(...body);
 }
 $('#signout').addEventListener('click', () => toast('The real app stops the server and closes the session.'));
-const start = d => { if (d?.ws) S = d; draw(); };
+// A page update can hand back a session saved by an older version. Use it only if it has the same shape; otherwise start fresh.
+const sameShape = (a, b) => Object.keys(b).every(k => k in a && typeof a[k] === typeof b[k] && (!b[k] || typeof b[k] !== 'object' || Array.isArray(b[k]) || k === 'vals' || k === 'build' || sameShape(a[k] || {}, b[k])));
+const start = d => { if (d?.shape === SHAPE && sameShape(d, S)) S = d; draw(); };
 self.claude?.hot?.snapshot?.(() => S);
 self.claude?.hot?.ready ? self.claude.hot.ready(start) : start(self.claude?.hot?.data);
 }

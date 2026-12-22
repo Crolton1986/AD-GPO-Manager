@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Test OU manager</title>
+<meta name="claude:search" content="Clickable prototype of an Active Directory test OU and GPO tool, on sample data. Browse workspaces, build a test OU tree from production, see every attached GPO, copy one or several GPOs per change, compare a copy with production, rename it for production, track Git pull request approvals, retire and purge a workspace, and edit a company profile. White admin console with a blue bar; orange marks production, blue marks test.">
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <strong>AD Test OU Manager</strong>
+  <span id="who"></span>
+  <button id="signout" class="bare">Sign out</button>
+</header>
+<nav id="nav" aria-label="Main"></nav>
+<main id="main" tabindex="-1"></main>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>

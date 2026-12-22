@@ -1,0 +1,415 @@
+# AD Test OU Manager: concepts
+
+Status: concepts agreed. No application code exists yet. Section 11 lists the
+decisions; `design/prototype` shows the screens on sample data.
+
+## 1. What we're building
+
+A PowerShell tool with a local Pode web UI. An admin picks part of production,
+and the tool builds a test copy of that OU structure with matching GPO links.
+They then make test copies of the GPOs they want to change, and clean up
+afterward.
+
+The Python version assumed one company's layout and naming format. This version
+moves those choices into a **profile** each company writes for itself. The safety
+rules stay in code, where a profile can't reach them.
+
+Nothing company-specific ships with the tool. Code, defaults, tests, sample data and
+docs use made-up names and `example.com`. The tool gets the domain and username from
+Windows at run time, and everything else from the profile, which stays out of the
+repository.
+
+## 2. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| Profile | A company's JSON rules: where test OUs go, how they're shaped and named, what's required |
+| Boundary | An OU registered as a place the tool may write. Pinned by objectGUID as well as DN |
+| Workspace | One test environment: the OUs, links and GPO copies built from one production source |
+| Source | The production OU a workspace was built from. Always read-only |
+| Marker | A short tag the tool writes in AD on each object it creates. It's how any admin's copy of the tool recognizes that object |
+| Run log | The local record of what this admin's copy of the tool did. Useful history, never proof of ownership |
+| Plan | An ordered list of exact changes, built without writing anything |
+| Run | One execution of an approved plan, with its results |
+
+## 3. Invariants and policy
+
+An invariant is hard-coded and has no setting. A policy belongs to the profile.
+A policy can make the tool stricter, but no policy value can relax an invariant.
+
+### Invariants
+
+1. Every OU write lands inside a registered boundary. That includes linking and
+   unlinking GPOs, which only works on test OUs.
+2. Production GPOs are read and linked, never edited or deleted.
+3. The tool never deletes a user, computer, group, or anything else it didn't
+   create. It never moves any object, including OUs. There's no code path for
+   either.
+4. Deletes are never recursive. OUs go one at a time, deepest first.
+5. An object is deleted only if it carries the tool's marker, and that marker names
+   the object's own objectGUID.
+6. Nothing is written without a plan that someone reviewed and approved.
+7. Every write is read back from AD and compared before the next step starts.
+8. If a check can't be completed, the answer is no. A timeout, access denied or
+   unexpected object type counts as a failed check.
+
+A boundary can't be the domain root, the Domain Controllers OU, or an ancestor of
+either. It can't contain a domain controller or a critical system object. If the
+OU at a boundary's DN no longer has the pinned GUID, writes stop until someone
+registers it again.
+
+### Policies
+
+| Area | Examples |
+|---|---|
+| Placement | Boundary OUs, one area per admin / team / ticket, layout strategy |
+| Naming | Templates for OUs and GPO copies, date format, maximum length |
+| Tickets | Required or not, format, which operations need one |
+| Source scope | OUs that may be cloned, OUs that never may, maximum depth and object count |
+| GPO copies | Copy ACLs, copy WMI filter, disable or keep the original's link |
+| Cleanup | Hold period, workspace expiry, whether a GPO backup is kept and for how long |
+| Limits | Maximum changes per plan, how long an approved plan stays valid |
+
+## 4. Layout strategies
+
+Companies organize production differently, so the profile picks how a source maps
+into the test area. Example source: `OU=Sales,OU=Office,OU=Workstations`.
+
+| Strategy | Result | Fits |
+|---|---|---|
+| `mirror` | Rebuilds the ancestors with their links, then the subtree | A separate `OU=Test`, when you want the same chain as production. This is what the Python version did |
+| `flatten` | Rebuilds only the subtree, and puts the ancestors' effective links on its top OU | A separate test root, when deep trees are a nuisance |
+| `sibling` | Builds under a test OU inside the production branch, such as `OU=Test,OU=Workstations` | Companies that keep test next to production. Ancestor policy is inherited naturally |
+
+`flatten` has to reorder links. Non-enforced links favor the nearest OU, while
+enforced links favor the farthest, so the planner computes the effective order and
+the parity check confirms it.
+
+`sibling` needs one boundary per branch. Each is registered individually; a
+wildcard such as "any OU named Test" isn't accepted, because someone could create
+one.
+
+### Parity, and what it can't prove
+
+After a build, the tool compares effective GPO links, order, enforcement and Block
+Inheritance between source and workspace. The report has to be honest about
+things that can still differ:
+
+- Group Policy Preferences items targeted at a specific OU won't match the clone.
+  The planner scans for these and lists them.
+- OU permissions aren't cloned, so delegation differs. A computer moved into a
+  test OU may also be unable to update its LAPS password.
+- If Entra Connect filters by OU, moving a synced user or device into an unsynced
+  test OU can remove it from Entra ID. The UI warns about this before anyone
+  moves an account.
+
+## 5. The profile
+
+Profiles are created, edited, imported and exported in the UI. Nobody needs to open
+a file. Behind the forms, a profile is stored as JSON and checked against a schema
+on every save and load. It is never a `.ps1` file, and no value is ever executed or expanded as PowerShell. Anyone who could edit a script
+profile could run code as a domain admin.
+
+What the UI saves looks like this:
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "Example profile",
+  "boundaries": [
+    { "id": "main", "dn": "OU=Test,DC=example,DC=com", "guid": "set at registration" }
+  ],
+  "placement": {
+    "strategy": "mirror",
+    "workspacePath": ["{Username}", "{Ticket}"]
+  },
+  "source": {
+    "allow": ["OU=Company,DC=example,DC=com"],
+    "deny": ["OU=Tier0,OU=Company,DC=example,DC=com"],
+    "maxDepth": 8,
+    "maxOUs": 200
+  },
+  "naming": {
+    "gpoCopy": "TEST-{SourceName}-{Date:yyyyMMdd}",
+    "scope": { "computer": "C", "user": "U", "both": "CU" }
+  },
+  "ticket": { "requiredFor": ["build", "copyGpo", "cleanup"], "pattern": "^CHG\\d{7}$" },
+  "gpoCopy": { "copyAcl": true, "copyWmiFilter": true, "originalLink": "disable" },
+  "cleanup": { "holdDays": 14, "expireAfterDays": 90, "backupGpo": true }
+}
+```
+
+Naming tokens come from a fixed list. Unknown tokens fail validation, values are
+DN-escaped, and ticket patterns run with a timeout so a bad regex can't hang the
+app.
+
+A profile is validated in two passes: the JSON shape, then the live domain. Each
+plan records the profile's hash, so editing the profile invalidates open plans. A
+company can put one profile on a read-only share while each admin runs their own
+copy of the tool.
+
+First run is a wizard in the UI: detect the domain, choose a boundary, pick a strategy, set
+naming, then preview the result for a real OU. The preview writes nothing.
+
+## 6. What the tool can do to each thing
+
+This says which actions exist at all. Section 9 covers who's allowed to run them.
+
+| Entity | Create | Read | Update | Delete |
+|---|---|---|---|---|
+| Profile | Wizard or import | View, validate, export | Yes, versioned. Existing workspaces keep the version they were built with | Archive, only with no active workspaces |
+| Workspace | Build from a source | Tree, parity, history | Owner, expiry, notes. Re-sync from source comes later | Two-stage cleanup |
+| Test OU | As part of a build, or added by hand inside a workspace | Contents, links, marker | Rename, Block Inheritance | Two-stage cleanup, empty only |
+| GPO link | On workspace OUs: a production GPO, or a copy this tool made | Order and flags | Order, enforced, enabled | Unlink, on workspace OUs. The GPO itself is untouched |
+| GPO copy | From a linked GPO | Settings report, diff against original | Name, comment. Settings are edited in GPMC | Two-stage cleanup, backup first |
+| Production OU / GPO | No | Yes | No | No |
+| User / computer / group | No | Counted and listed as blockers | No | No |
+| Run / audit record | Automatic | Yes | No | No |
+
+Link and unlink previews show how many computers and users sit in or below the OU,
+since the change affects them at their next policy refresh. An unlink records the
+link's order and flags so it can be put back.
+
+Update goes through the same plan, approval and verification as create and delete.
+
+## 7. How a change happens
+
+1. **Preflight.** PowerShell version, modules, GroupPolicy worker, permissions, boundary GUIDs, no unfinished runs. One
+   domain controller is picked and used for the whole run, so replication lag
+   can't produce a stale answer.
+2. **Plan.** Reads AD and produces exact steps with before and after values.
+3. **Approve.** The browser sends back only the plan ID and fingerprint. The
+   server rebuilds the plan from live AD and refuses if anything changed.
+   Destructive plans also require typing the workspace name.
+4. **Execute.** For each step: record the intent, recheck the guard, write, read
+   back, compare, record the result.
+5. **Verify.** Read the whole workspace again and compare it to the plan. A run is
+   "Verified" only if this passes, otherwise "Needs attention".
+
+One run at a time, held by a lock.
+
+If a build or copy step fails, the tool rolls back only the objects that run
+created, using the same delete checks as cleanup. If a cleanup step fails, it
+stops; there is nothing safe to undo.
+
+Intent is recorded before each write, so a crash leaves evidence. On the next start
+the app is read-only until the unfinished run is reconciled against AD.
+
+## 8. Cleanup
+
+This is the riskiest feature, so it has two stages with a wait between them.
+
+**Retire** disables the workspace's GPO links and marks it retired. It's fully
+reversible. It is refused while accounts are inside, since disabling links would
+change policy on live machines.
+
+**Purge** becomes available after the hold period. It needs a fresh plan and a new
+approval; approving a retire never approves a purge.
+
+Before purging, every item must pass:
+
+| Check | OU | GPO copy |
+|---|---|---|
+| Inside a boundary, and not the boundary itself | yes | n/a |
+| Marker present, and it names this object's own GUID | yes | yes |
+| Hold period is over | yes | yes |
+| Contains nothing except OUs that are also in this plan | yes | n/a |
+| No links outside this workspace, checked across the domain and sites | n/a | yes |
+| Backup written and readable | structure snapshot | `Backup-GPO` |
+
+"Contains nothing" means any object, not just users, computers and groups.
+Contacts, printers, shared folders and service accounts all block it. The UI names
+each blocker and leaves it for the admin to move. There's no force button.
+
+The checks are repeated right before each delete. A computer could still be moved
+in during the gap between the last check and the delete. Because the delete isn't
+recursive, the domain controller itself refuses to delete an OU with a child.
+The Python version used `Remove-ADOrganizationalUnit -Recursive` and had no such
+backstop.
+
+Accidental-deletion protection stays on until an OU's own step, then goes back on
+if the delete fails. Preflight warns if the AD Recycle Bin is off.
+
+Objects without a valid marker can't be deleted by the tool and are removed by hand
+in ADUC. That includes test OUs built by the Python version. Expired workspaces are
+flagged for review; nothing is ever cleaned up on a timer.
+
+### The marker
+
+Any admin can clean up any workspace, as long as their profile includes its boundary
+and AD gives them the rights. The marker makes that possible because it lives in AD
+instead of on the laptop of whoever built the workspace.
+
+It holds the workspace ID, the object's own GUID, who created it and when. Retiring
+adds the retire date and which links were enabled, so another admin can see the hold
+period and can undo the retire. On OUs it goes in `adminDescription`; on GPO copies
+it goes in the Comment, after the ticket. Length limits need checking in the lab.
+
+The GUID matters most for GPOs. If someone duplicates a test copy in GPMC and its
+Comment comes along, the duplicate has a different GUID, so the tool won't treat it
+as its own. If someone promotes a test copy by linking it in production, the check
+for outside links blocks the delete.
+
+A marker isn't proof against a malicious admin, since anyone who can edit an OU can
+write one. The other checks still apply: a marked OU outside the boundary, or with
+anything unexpected inside, isn't deleted.
+
+When the workspace was built by someone else, the approval screen says so by name.
+GPO rights can also get in the way. A delegated admin can usually delete only GPOs
+they created, so a profile can name an admin group that gets edit rights on every
+copy. Preflight checks this before a retire, not halfway through a purge.
+
+## 9. Security
+
+Running locally doesn't make it safe. A web server running as a domain admin is a
+target for other processes, other users on a shared jump box, and any website open
+in the admin's browser.
+
+| Threat | Control |
+|---|---|
+| Another user or process calls the local port | Bind to 127.0.0.1 and require a session on every route except the static page and launch exchange. The launcher opens the browser with a single-use token that expires in seconds |
+| A website sends requests to localhost | The session travels in a request header, not a cookie, so browsers never attach it automatically. `Origin` must match on writes, and a missing one is refused |
+| DNS rebinding | `Host` must be the exact address and port |
+| Hostile names in AD, such as an OU containing HTML | The page renders data as text only, with a strict Content Security Policy and no CDN |
+| PowerShell or LDAP injection | No `Invoke-Expression`. Values are passed as parameters; filters and DNs go through one escaping module |
+| Tampered code or profile | Signed scripts, a pinned Pode version shipped with the app, profile hash on every plan |
+| Tampered history | Append-only log, each entry hashed with the previous one. This reveals edits but can't prevent them, so entries can also go to the Windows Event Log |
+| Tool left running | Idle timeout stops the server |
+
+The Python version had no session check and allowed requests with no `Origin`. On
+a shared jump box, that let any logged-in user act as the admin running the tool.
+
+Pode 2.14's session cookies have no `SameSite` option, which is another reason to
+use header sessions.
+
+### Signing in
+
+The tool has no accounts, roles or password form of its own. Windows does the sign-in, and
+AD decides what that account can do.
+
+1. The admin starts the launcher from their normal desktop session.
+2. It asks which admin account to use, then starts the server through Windows
+   `runas`. Windows prompts for the password or smart card.
+3. The server runs as the admin account. The browser opens as the normal user, so
+   nobody browses the web as a domain admin.
+4. The UI always shows the account and domain controller in use. Signing out stops
+   the server.
+
+A password form in the web page was considered and rejected. The GroupPolicy
+cmdlets have no `-Credential` parameter and always run as the process owner, so the
+app would have to hold an admin password and start another process with it. It
+would also lock out anyone who signs in with a smart card.
+
+What this requires:
+
+- The launcher creates the single-use token and gives the server only its hash,
+  because command lines can be visible to other processes.
+- The install folder must not be writable by the normal account. Otherwise anything
+  running as that user could change code that then runs as an admin. Preflight
+  refuses to start if it is.
+- Profiles and the run log live in the admin account's own folder.
+- If `runas` is blocked, or the launcher is already running as the admin account,
+  the server prints its address instead of opening a browser as that account.
+- Malware already running in the normal session could still tamper with the browser.
+  Companies that worry about that should run the tool from a dedicated admin
+  workstation.
+
+### Least privilege
+
+The best guard is one our bugs can't get past. The recommended setup is a delegated
+account with rights to manage OUs and links **only under the boundary**, plus
+membership in Group Policy Creator Owners. AD then refuses a production write even
+if our code tries one. Preflight shows a warning when run as Domain Admin. Whether
+`Copy-GPO -CopyAcl` works fully with those rights needs testing in a lab.
+
+## 10. Technical shape
+
+- **PowerShell 7.6 or later,** enforced with `#Requires`. 7.6 is the current LTS,
+  supported until November 2028. 7.4 and 7.5 both left support on November 10, 2026.
+- **ActiveDirectory module,** loaded natively in PowerShell 7. That needs RSAT on
+  Windows 10 1809 / Server 2019 or later.
+- **GroupPolicy module,** run in a worker (see below).
+- **Pode 2.14.2,** bundled. It ships a .NET 10 build, which is what 7.6 runs on.
+- **Front end:** static HTML, CSS and plain JavaScript over a JSON API. No Node, no
+  build step.
+- **Storage:** JSON files under `%LOCALAPPDATA%`, readable only by the current
+  user. No database module.
+- **Tests:** Pester, against a fake in-memory directory, so logic runs without a
+  domain. A static test fails the build if banned commands appear, including
+  `-Recursive`, `Move-ADObject`, `Remove-ADObject`, `Remove-ADComputer`, `Remove-ADUser` and
+  `Invoke-Expression`.
+
+```
+src/
+  Start-ADTestOU.ps1      launcher
+  Core/                   DN handling, profile, naming, planners. No AD calls
+  Guard/                  invariants. Small, no dependency on the profile
+  Directory/              Real and Fake providers behind one interface
+  Worker/                 GroupPolicy functions, run in 5.1
+  Engine/                 executor, verification, run log
+  Web/                    Pode routes and static files
+lib/Pode/                 pinned copy
+build/                    test, sign, zip
+tests/
+```
+
+Only the Engine can call a provider's write functions, and it always goes through
+the Guard. Routes can create and approve plans but can't write to AD.
+
+### The GroupPolicy worker
+
+Microsoft lists GroupPolicy as untested in PowerShell 7. It loads through a
+compatibility layer that runs it in a background Windows PowerShell 5.1 process
+and passes back copies of objects instead of live ones. Admins have reported
+`Get-GPInheritance` returning strings where 5.1 returns link objects. A tool that
+verifies link order can't rely on that.
+
+So the app runs entirely in PowerShell 7 and starts one 5.1 worker process for
+Group Policy calls only. The worker has a short fixed list of functions, such as
+"copy this GPO" and "read links on this OU". Each one works with live objects
+inside the worker and returns plain values. It never accepts script text, and it
+repeats the Guard check before a write. 5.1 is part of Windows, so there's nothing
+extra to install.
+
+### Packaging
+
+PyInstaller, the Python environments and the npm build all go away. The build
+script runs the tests, collects `src/` and the pinned `lib/Pode/`, signs every
+script, and writes a versioned zip with a hash list. There's no exe, which also
+removes the antivirus false positives the old build warned about. The fake
+directory still ships so anyone can try the tool with `-Fake`, and the console
+window stays visible so startup errors are readable.
+
+### Screens
+
+Every task happens in the UI; the launcher is the only thing run by hand.
+
+Setup wizard, Workspaces, Build (pick source, preview, approve), Workspace detail
+(tree with ORIGINAL and COPY markers, link and unlink, parity), Cleanup, Runs,
+Profiles.
+
+### Build order
+
+1. Core, Guard, fake directory, tests
+2. Engine, with plan, verify, rollback and crash recovery
+3. Pode shell, session security, read-only screens
+4. Build and Copy GPO
+5. Retire and Purge
+6. Real AD provider, checked in a lab domain
+
+The real provider is last so that everything that decides *whether* to write is
+tested before anything *can*.
+
+## 11. Decisions
+
+- PowerShell 7.6 or later.
+- The tool never moves objects. Links change only on test OUs.
+- Profiles are managed in the UI and can be exported and shared.
+- Windows handles sign-in. There is no user management in the app.
+- Ownership is a marker in AD, so any admin with the rights can clean up. Run logs
+  stay local to each admin.
+- `mirror` and `sibling` layouts ship first, `flatten` later.
+- 14-day hold by default, never less than 1.
+
+Still to prove in a lab: `Copy-GPO -CopyAcl` with delegated rights, marker length
+and where it's writable, and the `runas` launch.

@@ -1,0 +1,299 @@
+'use strict';
+{
+// Prototype on sample data. Nothing here talks to a server or to AD.
+// AD names are untrusted, so the page is built with h(): strings become text
+// nodes, never markup. The real UI keeps this rule.
+const $ = s => document.querySelector(s);
+const h = (tag, props, ...kids) => {
+  const [t, ...cls] = tag.split('.'), e = document.createElement(t);
+  if (cls.length) e.className = cls.join(' ');
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v;
+    else if (k === 'checked') e.checked = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.flat(9).filter(k => k != null && k !== false));
+  return e;
+};
+const btn = (label, fn, cls, props) => h('button' + (cls ? '.' + cls : ''), { type: 'button', onclick: fn, ...props }, label);
+const tag = (text, kind) => h('span.tag.' + kind, null, text);
+const count = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many);
+
+const ME = 'EXAMPLE\\admin1', DOMAIN = 'DC=example,DC=com';
+const L = (name, o) => ({ name, kind: 'prod', on: true, enforced: false, ...o });
+const PROD = [
+  { id: 'company', name: 'Company', d: 0, links: [L('Company Baseline', { enforced: true }), L('Password Policy UI')] },
+  { id: 'ws', name: 'Workstations', d: 1, links: [L('Workstation Defaults'), L('Windows Update Ring 2')] },
+  { id: 'office', name: 'Office', d: 2, links: [L('Office Lock Screen')] },
+  { id: 'sales', name: 'Sales', d: 3, links: [L('Sales Desktop'), L('Mapped Drives'), L('Legacy Printers', { on: false })] },
+  { id: 'teama', name: 'TeamA', d: 4, links: [L('TeamA Printers')] },
+  { id: 'teamb', name: 'TeamB', d: 4, links: [L('TeamB Printers')], block: true },
+  { id: 'marketing', name: 'Marketing', d: 3, links: [L('Marketing Apps')] },
+  { id: 'kiosks', name: 'Kiosks', d: 2, links: [L('Kiosk Defaults')] },
+  { id: 'tier0', name: 'Tier0', d: 1, links: [], denied: true },
+];
+const clone = x => JSON.parse(JSON.stringify(x));
+const parentOf = (list, i) => { for (let j = i - 1; j >= 0; j--) if (list[j].d < list[i].d) return j; return -1; };
+// Ancestors plus the chosen OU and everything below it.
+const pick = id => {
+  const i = PROD.findIndex(o => o.id === id), keep = new Set([i]);
+  for (let p = parentOf(PROD, i); p >= 0; p = parentOf(PROD, p)) keep.add(p);
+  for (let j = i + 1; j < PROD.length && PROD[j].d > PROD[i].d; j++) keep.add(j);
+  return PROD.filter((o, j) => keep.has(j)).map(clone);
+};
+const dnOf = (list, i, base) => {
+  const parts = [];
+  for (let j = i; j >= 0; j = parentOf(list, j)) parts.push('OU=' + list[j].name);
+  return parts.join(',') + ',' + base;
+};
+const day = n => { const d = new Date(); d.setDate(d.getDate() + n); return d; };
+const fmt = d => new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+const stampDate = (d = new Date()) => { return '' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0'); };
+
+const seed = () => {
+  const sales = pick('sales'), n = sales.find(o => o.id === 'sales');
+  n.links[0].on = false;
+  n.links.unshift(L('TEST-Sales Desktop-' + stampDate(day(-6)), { kind: 'copy', by: ME }));
+  n.objects = [{ type: 'Computer', name: 'SALES-TEST-01' }, { type: 'Computer', name: 'SALES-TEST-02' }];
+  return {
+    ws: [
+      { id: 'w1', name: 'admin1 / CHG0041822', source: 'sales', by: ME, state: 'Active', built: +day(-6), ous: sales },
+      { id: 'w2', name: 'admin2 / CHG0040967', source: 'marketing', by: 'EXAMPLE\\admin2', state: 'Retired', built: +day(-71), retired: +day(-20), ous: pick('marketing').map(o => ({ ...o, links: o.links.map(l => ({ ...l, on: false, was: l.on })) })) },
+      { id: 'w3', name: 'admin1 / CHG0041510', source: 'kiosks', by: ME, state: 'Retired', built: +day(-34), retired: +day(-4), ous: pick('kiosks').map(o => ({ ...o, links: o.links.map(l => ({ ...l, on: false, was: l.on })) })) },
+    ],
+    runs: [
+      { at: +day(-4), what: 'Retire', target: 'admin1 / CHG0041510', result: 'Verified', steps: ['Disabled 6 GPO links', 'Wrote the retire date to 4 OU markers', 'Read all 4 OUs back and compared: match'] },
+      { at: +day(-6), what: 'Copy GPO', target: 'admin1 / CHG0041822', result: 'Verified', steps: ['Copied "Sales Desktop" with its permissions', 'Copied the WMI filter', 'Wrote the ticket and marker to the Comment', 'Linked the copy at position 1', 'Disabled the original link', 'Read the GPO and links back: match'] },
+      { at: +day(-6), what: 'Build', target: 'admin1 / CHG0041822', result: 'Verified', steps: ['Created 6 OUs', 'Linked 10 production GPOs', 'Set Block Inheritance on TeamB', 'Compared effective policy with production: match'] },
+      { at: +day(-7), what: 'Build', target: 'admin1 / CHG0041799', result: 'Rolled back', steps: ['Created 2 OUs', 'Linking "Workstation Defaults" failed: access denied', 'Removed the 2 OUs this run created', 'Read the parent OU back: nothing left behind'] },
+    ],
+    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{SourceName}-{Date}', ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
+    page: 'workspaces', open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
+  };
+};
+let S = seed();
+
+const ws = () => S.ws.find(w => w.id === S.open);
+const base = w => { if (w.base) return w.base; const [a, t] = w.name.split(' / '); return (t ? 'OU=' + t + ',' : '') + 'OU=' + a + ',' + S.profile.boundary; };
+const ticketOk = t => { try { return new RegExp(S.profile.ticket).test(t); } catch { return false; } };
+const holdLeft = w => Math.max(0, S.profile.hold - Math.floor((Date.now() - w.retired) / 864e5));
+const objects = w => w.ous.flatMap(o => (o.objects || []).map(x => ({ ...x, ou: o.name })));
+const log = (what, target, steps, result = 'Verified') => S.runs.unshift({ at: Date.now(), what, target, result, steps });
+
+let timer;
+const toast = t => { $('#toast').textContent = t; clearTimeout(timer); timer = setTimeout(() => $('#toast').textContent = '', 5000); };
+const go = (page, extra) => { Object.assign(S, extra, { page }); draw(); $('#main').scrollTop = 0; $('#main').focus(); };
+const close = () => $('#dlg').close();
+
+// Every write goes through this: exact changes, warnings, then approve.
+const approve = ({ title, changes, warn = [], typed, label = 'Approve and run', kill, fields, valid = () => true, run }) => {
+  const box = typed && h('input', { id: 'typed', autocomplete: 'off', oninput: check });
+  const yes = btn(label, () => { close(); run(); draw(); }, kill ? 'kill' : 'main');
+  const list = h('div');
+  function check() {
+    list.replaceChildren(h('h2', null, 'What will change'), h('ul.checks', null, (typeof changes === 'function' ? changes() : changes).map(([k, v]) => h('li', null, h('strong', null, k), h('span', null, v)))));
+    yes.disabled = !valid() || (typed && box.value !== typed);
+  }
+  const f = fields && fields(check);
+  check();
+  $('#dlg').replaceChildren(h('h2', null, title), f || '', list,
+    ...warn.map(([kind, t]) => h('p.note.' + kind, null, t)),
+    typed ? h('label', { for: 'typed' }, 'Type the workspace name to confirm', h('small', null, typed), box) : '',
+    h('div.row', null, btn('Cancel', close), yes));
+  $('#dlg').showModal();
+};
+
+const tree = (ous, opt = {}) => h('ul.tree', null, ous.map(o => {
+  const pad = 'padding-left:' + (8 + o.d * 18) + 'px';
+  const inner = [h('span', null, o.name), o.block && tag('Blocks inheritance', 'off'), o.denied && opt.pick && tag('Not allowed', 'bad'),
+    h('span.n', null, o.objects?.length ? count(o.objects.length, 'computer') + ', ' : '', count(o.links.length, 'link'))];
+  const el = opt.pick ? h('button', { type: 'button', 'aria-pressed': String(o.id === opt.sel), disabled: o.denied, onclick: () => opt.pick(o.id) }, inner)
+    : h('div.line.row', null, inner);
+  el.style.cssText = pad;
+  return h('li', null, el);
+}));
+
+const state = w => w.state === 'Active' ? tag('Active', 'test')
+  : holdLeft(w) ? tag('Retired, ' + count(holdLeft(w), 'day') + ' left', 'off') : tag('Ready to purge', 'prod');
+const table = (heads, rows) => h('table.stack', null, h('thead', null, h('tr', null, heads.map(x => h('th', null, x)))),
+  h('tbody', null, rows.map(r => h('tr', null, r.map((c, i) => h('td', { 'data-l': heads[i] }, h('div', null, c)))))));
+const link = (text, fn) => h('a.link', { href: '#', onclick: e => { e.preventDefault(); fn(); } }, text);
+
+const views = {
+  workspaces: () => [
+    h('div.head', null, h('div', null, h('h1', null, 'Workspaces'), h('p.dim', null, 'Every test tree carrying the tool’s marker in this boundary, whoever built it.')),
+      btn('Build a workspace', () => go('build', { build: { step: 1, source: 'sales', ticket: 'CHG0042007' } }), 'main')),
+    table(['Workspace', 'Built from', 'Built by', 'Built', 'State'], S.ws.map(w => [
+      link(w.name, () => go('workspace', { open: w.id, sel: w.source })), PROD.find(o => o.id === w.source).name,
+      w.by === ME ? 'You' : w.by, fmt(w.built), state(w)])),
+    !S.ws.length && h('p.note', null, 'Nothing here yet. Build a workspace to get started.'),
+  ],
+
+  build: () => {
+    const b = S.build, src = PROD.find(o => o.id === b.source), at = PROD.indexOf(src), sib = S.profile.strategy === 'sibling' && at > 0;
+    const ous = sib ? pick(b.source).filter(o => o.d >= src.d).map(o => ({ ...o, d: o.d - src.d })) : pick(b.source);
+    const links = ous.reduce((n, o) => n + o.links.length, 0), p = S.profile;
+    const area = p.path.replace('{Username}', 'admin1').replace('{Team}', 'Desktop'), name = area + (p.perTicket ? ' / ' + b.ticket : '');
+    const root = (p.perTicket ? 'OU=' + b.ticket + ',' : '') + 'OU=' + area + ',' + (sib ? 'OU=Test,' + dnOf(PROD, parentOf(PROD, at), DOMAIN) : p.boundary);
+    const steps = h('ol.steps', null, ['Choose source', 'Review', 'Result'].map((t, i) => h('li', { 'aria-current': b.step === i + 1 && 'step' }, t)));
+    if (b.step === 1) {
+      const next = btn('Preview changes', () => { b.step = 2; draw(); }, 'main', { disabled: !ticketOk(b.ticket) || S.ws.some(w => w.name === name) });
+      const msg = h('p.small', { role: 'status' });
+      const check = () => {
+        const nm = area + (p.perTicket ? ' / ' + b.ticket : ''), dup = S.ws.some(w => w.name === nm);
+        next.disabled = !ticketOk(b.ticket) || dup;
+        msg.textContent = !ticketOk(b.ticket) ? 'That doesn’t match your company’s ticket format.' : dup ? 'A workspace with this name already exists.' : '';
+        t.setAttribute('aria-invalid', String(next.disabled));
+      };
+      const t = h('input', { id: 'ticket', value: b.ticket, autocomplete: 'off', oninput: e => { b.ticket = e.target.value.trim(); check(); } });
+      check();
+      return [h('h1', null, 'Build a workspace'), steps, h('div.split', null,
+        h('div', null, h('label', null, 'Ticket', t), msg, h('p', null, 'Selected: ', h('strong', null, src.name), '. You’ll get ' + count(ous.length, 'OU') + ' and ' + count(links, 'GPO link') + '. No users or computers are copied.'), next),
+        h('div.pane', null, h('h2', null, 'Production OUs ', tag('Read only', 'prod')), tree(PROD, { sel: b.source, pick: id => { b.source = id; draw(); } })))];
+    }
+    if (b.step === 2) return [h('h1', null, 'Review before anything is written'), steps,
+      h('div.half', null,
+        h('div.pane.prod', null, h('h2', null, 'Production'), h('p.dn', null, DOMAIN), tree(ous)),
+        h('div.pane.test', null, h('h2', null, 'New test OUs'), h('p.dn', null, root), tree(ous))),
+      h('h2', null, 'Checks'),
+      h('ul.checks', null, [['Pass', 'Every new OU is inside the test boundary'], ['Pass', 'Link order, enforcement and Block Inheritance will match production'], ['Pass', 'Your account can create OUs and link GPOs here'],
+        ['Warning', '“Mapped Drives” targets a production OU by name in its preferences. That setting won’t apply in the test OU.']].filter(c => c[0] === 'Pass' || ous.some(o => o.id === 'sales')).map(([k, t]) => h('li', null, h('span', null, tag(k, k === 'Pass' ? 'test' : 'prod')), h('span', null, t)))),
+      h('div.row', null, btn('Back', () => { b.step = 1; draw(); }), btn('Approve and build ' + count(ous.length, 'OU'), () => {
+        const id = 'w' + Date.now();
+        S.ws.unshift({ id, name, source: b.source, by: ME, state: 'Active', built: Date.now(), ous, base: root });
+        log('Build', name, ['Created ' + count(ous.length, 'OU'), 'Linked ' + count(links, 'production GPO'), 'Read everything back and compared: match']);
+        b.step = 3; b.id = id; b.made = [ous.length, links]; draw();
+      }, 'main'))];
+    return [h('h1', null, 'Built and verified'), steps,
+      h('ul.checks', null, [b.made[0] + ' of ' + b.made[0] + ' OUs exist and carry the marker', b.made[1] + ' of ' + b.made[1] + ' links match in order, enforcement and state', 'Effective policy matches production'].map(t => h('li', null, h('span', null, tag('Verified', 'test')), h('span', null, t)))),
+      btn('Open workspace', () => go('workspace', { open: b.id, sel: b.source }), 'main')];
+  },
+
+  workspace: () => {
+    const w = ws(); if (!w) return views.workspaces();
+    const o = w.ous.find(x => x.id === S.sel) || w.ous[0], i = w.ous.indexOf(o), live = w.state === 'Active';
+    const hit = w.ous.filter((x, j) => j === i || (j > i && w.ous.slice(i + 1, j + 1).every(y => y.d > o.d))).reduce((n, x) => n + (x.objects?.length || 0), 0);
+    const impact = ['note', hit ? count(hit, 'computer') + ' in or below this OU will pick this up at the next policy refresh.' : 'No users or computers are in or below this OU.'];
+    const swap = (a, b) => { [o.links[a], o.links[b]] = [o.links[b], o.links[a]]; };
+    const move = (k, d) => approve({ title: 'Change link order on ' + o.name, changes: [['Order', '“' + o.links[k].name + '” goes from ' + (k + 1) + ' to ' + (k + d + 1)]], warn: [impact], run: () => { swap(k, k + d); log('Change link order', w.name, ['Updated link order on ' + o.name, 'Read the links back: match']); } });
+    const unlink = k => approve({ title: 'Unlink GPO', label: 'Approve and unlink', changes: [['Unlink', '“' + o.links[k].name + '” from ' + dnOf(w.ous, i, base(w))], ['GPO', 'Not changed or deleted']], warn: [impact],
+      run: () => { const [l] = o.links.splice(k, 1); if (l.kind === 'copy' && !w.ous.some(y => y.links.some(z => z.name === l.name))) (w.loose ||= []).push(l.name); log('Unlink GPO', w.name, ['Unlinked "' + l.name + '" from ' + o.name + ' (was position ' + (k + 1) + ')', 'Read the links back: match']); toast('Unlinked. The GPO itself wasn’t touched.'); } });
+    const add = () => {
+      const have = new Set(o.links.map(l => l.name)), all = new Map([...(w.loose || []).map(n => [n, 'copy']), ...[...PROD, ...S.ws.flatMap(x => x.ous)].flatMap(x => x.links).map(l => [l.name, l.kind])]);
+      const names = [...all.keys()].filter(n => !have.has(n)).sort(); let g = names[0];
+      approve({ title: 'Link a GPO to ' + o.name, label: 'Approve and link', warn: [impact],
+        fields: ck => h('label', null, 'GPO', h('select', { id: 'gpo', onchange: e => { g = e.target.value; ck(); } }, names.map(n => h('option', { value: n }, n + (all.get(n) === 'copy' ? ' (test copy)' : ' (production)'))))),
+        changes: () => [['Link', '“' + g + '” to ' + dnOf(w.ous, i, base(w))], ['Position', 'Last (' + (o.links.length + 1) + ')'], ['GPO', 'Not changed']],
+        run: () => { o.links.push(L(g, { kind: all.get(g) })); w.loose = (w.loose || []).filter(n => n !== g); log('Link GPO', w.name, ['Linked "' + g + '" to ' + o.name, 'Read the links back: match']); toast('Linked and verified.'); } });
+    };
+    const copy = k => {
+      const src = o.links[k], nm = S.profile.gpo.replace('{Scope}', 'CU').replace('{SourceName}', src.name).replace('{Date}', stampDate()); let t = '';
+      const dup = S.ws.some(x => x.ous.some(y => y.links.some(l => l.name === nm)));
+      approve({ title: 'Make a test copy', label: 'Approve and copy', valid: () => ticketOk(t) && !dup,
+        fields: ck => h('label', null, 'Ticket', h('small', null, 'Saved in the GPO’s Comment'), h('input', { id: 'cticket', autocomplete: 'off', placeholder: 'CHG0000000', oninput: e => { t = e.target.value.trim(); ck(); } })),
+        changes: [['Create', nm], ['Carry over', 'Permissions and WMI filter'], ['Link', 'The copy at position ' + (k + 1) + ' on ' + o.name], ['Disable', 'The link to the original on this test OU. Production isn’t touched.']],
+        warn: [impact, ...(dup ? [['bad', 'A copy with this name already exists today.']] : [])],
+        run: () => { src.on = false; o.links.splice(k, 0, L(nm, { kind: 'copy', by: ME })); log('Copy GPO', w.name, ['Copied "' + src.name + '" to "' + nm + '"', 'Wrote ' + t + ' and the marker to the Comment', 'Linked the copy and disabled the original link', 'Read the GPO and links back: match']); toast('Copy made and verified. Edit it in GPMC.'); } });
+    };
+    return [
+      h('div.head', null, h('div', null, h('h1', null, w.name), h('div.row.small', null, state(w), h('span.dim', null, 'Built from ' + PROD.find(x => x.id === w.source).name + ' by ' + (w.by === ME ? 'you' : w.by) + ', ' + fmt(w.built)))),
+        btn('Clean up', () => go('cleanup', { open: w.id }))),
+      !live && h('p.note', null, 'This workspace is retired. Its links are off and can’t be changed. Undo the retire from Cleanup to use it again.'),
+      h('div.split', null,
+        h('div.pane', null, h('h2', null, 'Test OUs'), tree(w.ous, { sel: o.id, pick: id => { S.sel = id; draw(); } })),
+        h('div', null, h('div.head', null, h('div', null, h('h2', null, o.name), h('div.dn.dim', null, dnOf(w.ous, i, base(w)))), btn('Link a GPO', add, 'main', { disabled: !live })),
+          o.links.some(l => l.kind === 'prod') && h('p.note.prod', null, 'Original means the real production GPO. Editing one in GPMC changes production. Make a test copy instead.'),
+          o.links.length ? h('ul.checks', { id: 'links' }, o.links.map((l, k) => { const li = h('li', null, h('strong', null, String(k + 1)),
+            h('div', null, h('div.row', null, h('strong', null, l.name), tag(l.kind === 'copy' ? 'Copy' : 'Original', l.kind === 'copy' ? 'test' : 'prod'), l.enforced && tag('Enforced', 'off'), !l.on && tag('Link off', 'off')),
+              live && h('div.row.acts', null, l.kind === 'prod' ? btn('Make test copy', () => copy(k)) : btn('Edit in GPMC', () => toast('The real app opens the Group Policy editor on this copy.')),
+                btn('Unlink', () => unlink(k)), btn('↑', () => move(k, -1), '', { disabled: !k, 'aria-label': 'Move ' + l.name + ' up' }), btn('↓', () => move(k, 1), '', { disabled: k === o.links.length - 1, 'aria-label': 'Move ' + l.name + ' down' })))); li.style.gridTemplateColumns = '20px minmax(0,1fr)'; return li; })) : h('p.dim', null, 'No GPOs are linked here.'),
+          w.loose?.length > 0 && [h('h2', null, 'Copies not linked anywhere'), h('p', null, w.loose.join(', ')), h('p.small.dim', null, 'Still part of this workspace. Link them again, or they’ll be removed when it’s purged.')],
+          o.objects && [h('h2', null, 'In this OU'), h('p', null, o.objects.map(x => x.name).join(', ')), h('p.small.dim', null, 'The tool can’t move or delete these. Use ADUC.')]))];
+  },
+
+  cleanup: () => {
+    const w = ws() || S.ws[0]; if (!w) return [h('h1', null, 'Cleanup'), h('p.note', null, 'There’s nothing to clean up.')];
+    S.open = w.id;
+    const found = objects(w), copies = [...new Set([...(w.loose || []), ...w.ous.flatMap(o => o.links).filter(l => l.kind === 'copy').map(l => l.name)])], retired = w.state === 'Retired', left = retired ? holdLeft(w) : null;
+    const outside = copies.filter(c => S.ws.some(x => x !== w && x.ous.some(o => o.links.some(l => l.name === c))));
+    const checks = [
+      [true, 'All ' + w.ous.length + ' OUs are inside the test boundary'],
+      [true, 'All OUs and GPO copies carry a valid marker'],
+      [!found.length, found.length ? 'Objects are still inside: ' + found.map(x => x.name + ' (' + x.ou + ')').join(', ') + '. Move them out in ADUC, then check again.' : 'The OUs contain nothing except other OUs in this workspace'],
+      [!outside.length, outside.length ? 'Linked outside this workspace: ' + outside.join(', ') : 'No GPO copy is linked anywhere else'],
+      ...(retired ? [[!left, left ? 'Hold period has ' + count(left, 'day') + ' left' : 'The hold period is over']] : []),
+    ];
+    const ok = checks.every(c => c[0]), warn = w.by === ME ? [] : [['prod', 'This workspace was built by ' + w.by + ', not you.']];
+    const retire = () => approve({ title: 'Retire ' + w.name, label: 'Approve and retire', warn, changes: [['Turn off', 'Every GPO link in this workspace'], ['Delete', 'Nothing'], ['Next', 'Purge opens in ' + count(S.profile.hold, 'day')]],
+      run: () => { w.state = 'Retired'; w.retired = Date.now(); w.ous.forEach(o => o.links.forEach(l => { l.was = l.on; l.on = false; })); log('Retire', w.name, ['Disabled every GPO link', 'Wrote the retire date to each marker', 'Read everything back: match']); toast('Retired. You can undo this.'); } });
+    const undo = () => approve({ title: 'Undo retire', label: 'Approve and restore', warn, changes: [['Turn on', 'The links that were on before']], run: () => { w.state = 'Active'; delete w.retired; w.ous.forEach(o => o.links.forEach(l => { l.on = l.was; })); log('Undo retire', w.name, ['Restored link states from the markers', 'Read everything back: match']); toast('Restored and verified.'); } });
+    const purge = () => approve({ title: 'Purge ' + w.name, kill: true, label: 'Delete permanently', typed: w.name, warn,
+      changes: [['Back up', 'OU structure' + (copies.length ? ' and ' + count(copies.length, 'GPO copy', 'GPO copies') : '')], ...(copies.length ? [['Delete', copies.join(', ')]] : []), ['Delete', count(w.ous.length, 'OU') + ', deepest first: ' + [...w.ous].sort((a, b) => b.d - a.d).map(o => o.name).join(', ')], ['Keep', 'Every production GPO and OU']],
+      run: () => { S.ws = S.ws.filter(x => x !== w); log('Purge', w.name, ['Wrote and read back the backup', ...(copies.length ? ['Deleted ' + count(copies.length, 'GPO copy', 'GPO copies')] : []), 'Deleted ' + count(w.ous.length, 'OU') + ' one at a time, rechecking each', 'Read the boundary back: nothing left behind']); S.page = 'runs'; toast('Purged and verified.'); } });
+    return [h('h1', null, 'Cleanup'), h('p.dim', null, 'Retire first, wait out the hold period, then purge. Each needs its own approval.'),
+      h('div.split', null,
+        h('div', null, h('label', null, 'Workspace', h('select', { id: 'cws', onchange: e => { S.open = e.target.value; draw(); } }, S.ws.map(x => h('option', { value: x.id, selected: x === w }, x.name)))),
+          h('p', null, state(w)), warn.map(([k, t]) => h('p.note.' + k, null, t)), h('p.small.dim', null, 'Built ' + fmt(w.built), retired && '. Retired ' + fmt(w.retired) + '.')),
+        h('div', null, h('h2', null, retired ? 'Purge checks' : 'Retire checks'),
+          h('ul.checks', null, checks.map(([p, t]) => h('li', null, h('span', null, tag(p ? 'Pass' : 'Blocked', p ? 'test' : 'bad')), h('span', null, t)))),
+          h('div.row', null, retired ? [btn('Purge', purge, 'kill', { disabled: !ok }), btn('Undo retire', undo)] : btn('Retire', retire, 'main', { disabled: !ok }),
+            btn('Check again', () => { draw(); toast('Checked again.'); }),
+            found.length > 0 && btn('Sample: empty the OU', () => { w.ous.forEach(o => delete o.objects); draw(); toast('Pretend you moved them out in ADUC.'); })),
+          !ok && h('p.small.dim', null, 'There’s no way to force this.')))];
+  },
+
+  runs: () => [h('h1', null, 'Runs'), h('p.dim', null, 'What this account’s copy of the tool has done. Nothing here can be edited.'),
+    table(['When', 'Action', 'Workspace', 'Result', 'Steps'], S.runs.map(r => [fmt(r.at), r.what, r.target, tag(r.result, r.result === 'Verified' ? 'test' : 'bad'),
+      h('details', null, h('summary', null, count(r.steps.length, 'step')), h('ol', null, r.steps.map(s => h('li', null, s))))]))],
+
+  profile: () => {
+    const p = clone(S.profile), out = h('div.pane.test'), save = btn('Save profile', () => { S.profile = p; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
+    const errs = h('p.small', { role: 'status' });
+    const show = () => {
+      const bad = [];
+      if (!/^OU=.+,DC=.+/i.test(p.boundary)) bad.push('The boundary has to be an OU, never the whole domain.');
+      if (/^OU=Domain Controllers,/i.test(p.boundary)) bad.push('Domain Controllers can’t be a boundary.');
+      for (const [f, ok] of [['path', ['Username', 'Team']], ['gpo', ['Scope', 'SourceName', 'Date', 'Username']]])
+        for (const m of p[f].matchAll(/\{(.*?)\}/g)) if (!ok.includes(m[1])) bad.push('Unknown token {' + m[1] + '}.');
+      try { new RegExp(p.ticket); } catch { bad.push('The ticket format isn’t valid.'); }
+      if (!(p.hold >= 1)) bad.push('The hold period can’t be less than 1 day.');
+      if (!p.name.trim()) bad.push('Give the profile a name.');
+      errs.textContent = bad.join(' '); save.disabled = !!bad.length;
+      const ous = pick('sales'), area = p.path.replace('{Username}', 'admin1').replace('{Team}', 'Desktop');
+      const top = (p.perTicket ? 'OU=CHG0042007,' : '') + 'OU=' + area;
+      const sib = p.strategy === 'sibling';
+      out.replaceChildren(h('h2', null, 'What this produces'), h('p', null, 'Building from Sales would create:'),
+        h('p.dn', null, sib ? top + ',OU=Test,OU=Office,OU=Workstations,OU=Company,' + DOMAIN : top + ',' + p.boundary),
+        tree(sib ? ous.slice(3).map(o => ({ ...o, d: o.d - 3 })) : ous),
+        h('p.small', null, sib ? 'Policy from Office and above is inherited from production. Register one boundary for each branch.' : 'The OUs above Sales are rebuilt with their links, so policy matches.'),
+        h('h2', null, 'GPO copy name'), h('p.dn', null, p.gpo.replace('{Scope}', 'CU').replace('{SourceName}', 'Sales Desktop').replace('{Date}', stampDate()).replace('{Username}', 'admin1')));
+    };
+    const field = (label, k, hint, type = 'text') => h('label', null, label, hint && h('small', null, hint), h('input', { id: 'p-' + k, type, min: type === 'number' && 1, value: p[k], autocomplete: 'off', oninput: e => { p[k] = type === 'number' ? +e.target.value : e.target.value; show(); } }));
+    show();
+    return [h('div.head', null, h('div', null, h('h1', null, 'Profile'), h('p.dim', null, 'How your company lays out and names test OUs. The safety rules aren’t here because they can’t be changed.')),
+      h('div.row', null, btn('Import', () => toast('The real app loads a shared profile file and checks it first.')), btn('Export', () => toast('The real app saves this profile as a file to share.')))),
+      h('div.half', null, h('div', null,
+        field('Profile name', 'name'), field('Test boundary', 'boundary', 'The tool can’t write anywhere outside this OU'),
+        h('label', null, 'Layout', h('select', { id: 'p-strategy', onchange: e => { p.strategy = e.target.value; show(); } }, [['mirror', 'Mirror production under the test boundary'], ['sibling', 'Test OU next to production']].map(([v, t]) => h('option', { value: v, selected: p.strategy === v }, t)))),
+        field('Area name', 'path', 'Tokens: {Username}, {Team}'),
+        h('label.tick', null, h('input', { type: 'checkbox', id: 'p-tick', checked: p.perTicket, onchange: e => { p.perTicket = e.target.checked; show(); } }), h('span', null, 'Put each ticket in its own OU')),
+        field('GPO copy name', 'gpo', 'Tokens: {Scope}, {SourceName}, {Date}, {Username}'), field('Ticket format', 'ticket', 'A regular expression'),
+        field('Never clone from', 'deny'), field('Admin group with rights on GPO copies', 'group', 'Lets a teammate clean up copies you made'), field('Hold period, in days', 'hold', 'Between retire and purge', 'number'),
+        errs, save), out)];
+  },
+};
+
+const NAV = [['workspaces', 'Workspaces'], ['build', 'Build'], ['cleanup', 'Cleanup'], ['runs', 'Runs'], ['profile', 'Profile']];
+function draw() {
+  $('#who').textContent = 'Running as ' + ME + ' on DC01.example.com';
+  const at = S.page === 'workspace' ? 'workspaces' : S.page;
+  $('#nav').replaceChildren(...NAV.map(([id, t]) => h('a', { href: '#', 'aria-current': at === id && 'page', onclick: e => { e.preventDefault(); go(id, id === 'build' && S.build.step === 3 ? { build: { step: 1, source: 'sales', ticket: 'CHG0042007' } } : {}); } }, t)), h('p', null, 'Prototype with sample data. Nothing touches a real domain.'));
+  $('#main').replaceChildren(...views[S.page]().flat(3).filter(x => x));
+}
+$('#signout').addEventListener('click', () => toast('The real app stops the server and closes the session.'));
+const start = d => { if (d?.ws) S = d; draw(); };
+self.claude?.hot?.snapshot?.(() => S);
+self.claude?.hot?.ready ? self.claude.hot.ready(start) : start(self.claude?.hot?.data);
+}

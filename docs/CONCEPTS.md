@@ -133,7 +133,7 @@ What the UI saves looks like this:
   },
   "naming": {
     "gpoCopy": "TEST-{Ticket}-{Name}-{Date}",
-    "gpoProduction": { "startFrom": "original", "format": "{Scope}-{Name}-{Date}" },
+    "gpoProduction": "{Scope}-{Name}-{Date}",
     "dateFormat": "yyyyMMdd",
     "tokens": [
       { "name": "Site", "type": "fixed", "value": "HQ" },
@@ -152,29 +152,37 @@ alike. With `yyyyMMdd`, December 22, 2026 is `20261222`. In a test name it's the
 the copy was made; in a production name it's the day the GPO was made ready.
 `{Scope}` is C, U or CU, from which halves of the GPO are enabled.
 
-### Names belong to each GPO
+### One schema, one name per GPO
 
-One company-wide pattern can't name every GPO, so the profile only suggests. Each copy
-stores two values of its own, in its marker, where any admin's copy of the tool can
-read them:
+The profile defines the naming schema, and everyone uses it. There are two formats, one
+for test copies and one for production, and no screen lets an admin type a different
+one. That's what keeps names consistent across a team.
 
-- **Name** is what `{Name}` means for this GPO.
-- **Production name** is the format this GPO will use when it's made ready. It can mix
-  tokens and plain text, or be plain text only.
+What's set on each GPO is the value of its variables:
 
-Both are filled in when the GPO is copied and can be changed then, later, or at the
-Get ready step. By default the production name keeps the original's prefix and swaps
-in the new date. A profile can suggest the company format instead.
+- `{Name}`, which starts as the original's name without its prefix and date.
+- Any custom list or typed token the schema uses.
 
-| Original | Name | Production name, on December 22, 2026 |
+They're filled in when the GPO is copied, can be changed until it's handed off, and are
+stored in the copy's marker so every admin's tool shows the same thing.
+
+With the schema `{Scope}-{Name}-{Date}`:
+
+| Original | `{Name}` | Production name, on December 22, 2026 |
 |---|---|---|
 | `CU-Web Browser-20250602` | Web Browser | `CU-Web Browser-20261222` |
 | `C-Workstation Security-2025` | Workstation Security | `C-Workstation Security-20261222` |
 
+An original that doesn't follow the schema gets a name that does, once its copy is made
+ready. The original itself is never renamed.
+
 Splitting an existing name into prefix, name and date is a guess. A bare year is the
 risky case, since `2025` could be a date or a product version, so the tool points it
-out and asks the admin to check. Two GPOs can't end up with the same name, and a
-production name already in use blocks Get ready until someone changes it.
+out and asks the admin to check. Two GPOs can't end up with the same name. A production
+name already in use blocks Get ready until `{Name}` is changed.
+
+The schema is only as shared as the profile. A company should keep one profile on a
+read-only share, so an admin can't loosen the schema in their own copy.
 
 ### Tokens
 
@@ -281,7 +289,7 @@ Before it can be made ready: the differences have been reviewed, any newer produ
 edit has been dealt with, the new name is free and valid, filtering matches
 the original, and the AD and SYSVOL versions agree.
 
-The run backs up the copy, gives it the production name stored on that GPO, removes any cleanup
+The run backs up the copy, renames it using the production schema, removes any cleanup
 group added to its permissions, and puts the ticket and the name of the GPO it
 replaces in the Comment. The marker changes to "handed over". It's the same GPO, so
 what was tested is exactly what goes live.
@@ -533,7 +541,8 @@ tested before anything *can*.
 - `mirror` and `sibling` layouts ship first, `flatten` later.
 - Copies are compared with production, then renamed and handed off. The tool never
   links to production.
-- Each GPO keeps its own name and production name. The profile only suggests them.
+- The profile defines the naming schema and no screen can override it. Each GPO
+  stores only the values for its variables.
 - One date format per profile, `yyyyMMdd` by default.
 - 14-day hold by default, never less than 1.
 

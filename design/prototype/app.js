@@ -88,7 +88,7 @@ const seed = () => {
       { at: +day(-6), what: 'Build', target: 'admin1 / CHG0041822', result: 'Verified', steps: ['Created 6 OUs', 'Linked 10 production GPOs', 'Set Block Inheritance on TeamB', 'Compared effective policy with production: match'] },
       { at: +day(-7), what: 'Build', target: 'admin1 / CHG0041799', result: 'Rolled back', steps: ['Created 2 OUs', 'Linking "C-Workstation Security-2025" failed: access denied', 'Removed the 2 OUs this run created', 'Read the parent OU back: nothing left behind'] },
     ],
-    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodMode: 'original', prodGpo: '{Scope}-{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
+    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Scope}-{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
       tokens: [{ name: 'Site', type: 'fixed', value: 'HQ' }, { name: 'Team', type: 'list', value: 'Desktop, Server' }], ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
     page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
   };
@@ -162,13 +162,16 @@ const safe = v => /^[\w .-]+$/.test(v) && v.trim() === v;
 const custom = (k, p = S.profile) => p.tokens.find(t => t.name === k);
 const tokenValue = (k, c = {}, p = S.profile) => {
   const t = custom(k, p);
-  if (t) return t.type === 'fixed' ? t.value : S.vals[k] || (t.type === 'list' ? items(t)[0] : c.sample ? 'typed text' : '(' + k + ')');
+  if (t) return t.type === 'fixed' ? t.value : (c.vals || S.vals)[k] || (t.type === 'list' ? items(t)[0] : c.sample ? 'typed text' : '(' + k + ')');
   return { Ticket: c.ticket || '(ticket)', Name: c.name ?? (c.src && plain(c.src)), Date: stampDate(new Date(), p.dateFormat), Scope: p.scope[c.src ? scopeOf(c.src) : 'both'], Username: 'admin1', SourceOU: c.ou }[k];
 };
 const expand = (t, c, p) => t.replace(/\{(\w+)\}/g, (m, k) => tokenValue(k, c, p) ?? m);
-// Each GPO starts from the profile's suggestion, then keeps its own name and production format.
-const startFormat = (src, p = S.profile) => { const x = parts(src); return p.prodMode === 'original' ? x.pre + '{Name}' + x.sep + '{Date}' : p.prodGpo; };
-const prodName = l => expand(l.format ?? startFormat(l.src), { src: l.src, ticket: l.ticket, name: l.short ?? plain(l.src) });
+// The profile owns both name formats. A GPO only stores what goes in the variables.
+const vars = l => ({ src: l.src, ticket: l.ticket, short: l.short ?? plain(l.src), vals: { ...l.vals } });
+const build = (pattern, v) => expand(pattern, { src: v.src, ticket: v.ticket, name: v.short, vals: v.vals });
+const prodName = l => build(S.profile.prodGpo, vars(l));
+const gpoVars = () => asked(S.profile.gpo + S.profile.prodGpo);
+const varsOk = v => nameOk(v.short) && gpoVars().every(x => x.type === 'list' || safe(v.vals[x.name] || ''));
 const nameOk = n => n.trim() === n && n.length > 0 && !/[\\/:*?"<>|{}]/.test(n);
 const nameNote = src => parts(src).guess && '“' + parts(src).date + '” was read as a date. If it’s part of the name, add it back.';
 // Custom tokens a pattern needs from the person right now.
@@ -177,42 +180,43 @@ const askedOk = t => asked(t).every(x => x.type === 'list' || safe(S.vals[x.name
 const askFields = (t, then) => asked(t).map(x => h('label', null, x.name, h('small', null, 'Used in the name'), x.type === 'list'
   ? h('select', { id: 'v-' + x.name, onchange: e => { S.vals[x.name] = e.target.value; then(); } }, items(x).map(v => h('option', { value: v, selected: S.vals[x.name] === v }, v)))
   : h('input', { id: 'v-' + x.name, value: S.vals[x.name] || '', autocomplete: 'off', oninput: e => { S.vals[x.name] = e.target.value.trim(); then(); } })));
-const copyName = (src, t, name) => expand(S.profile.gpo, { src, ticket: t, name });
+const copyName = (v, t) => build(S.profile.gpo, { ...v, ticket: t });
 const taken = n => places(l => l.name === n).length || S.ws.some(w => w.loose?.some(x => x.name === n));
-const clash = (n, t, name) => taken(copyName(n, t, name)) || places(l => l.src === n && l.ticket === t).length;
+const clash = (v, t) => taken(copyName(v, t)) || places(l => l.src === v.src && l.ticket === t).length;
 const usesCopy = ({ l }) => l.on;
 // The original and any other ticket's copy of the same GPO on this OU.
 const rivals = ({ o, l }) => o.links.filter(x => x !== l && (x.src === l.src || (x.kind === 'prod' && x.name === l.src)));
 const inUse = p => { const on = p.o.links.filter(x => x.on && (x === p.l || rivals(p).includes(x))); return on.length ? on.map(x => x === p.l ? tag('This copy', 'test') : x.kind === 'copy' ? tag('Copy from ' + x.ticket, 'off') : tag('Original', 'prod')) : tag('Neither', 'off'); };
 
-const nameFields = (c, then) => h('fieldset.names', null, h('legend', null, c.src),
-  h('label', null, 'Name', h('small', null, nameNote(c.src) || 'What {Name} means for this GPO'), h('input', { 'data-n': 'short', value: c.short, autocomplete: 'off', oninput: e => { c.short = e.target.value; then(); } })),
-  h('label', null, 'Production name', h('small', null, 'Change it for this GPO only. Tokens work here.'), h('input', { 'data-n': 'format', value: c.format, autocomplete: 'off', oninput: e => { c.format = e.target.value; then(); } })));
-const renamePlan = (l, w) => { const c = { src: l.src, ticket: l.ticket, short: l.short ?? plain(l.src), format: l.format ?? startFormat(l.src) };
-  approve({ title: 'Names for this GPO', label: 'Approve and save', valid: () => nameOk(prodName(c)), fields: ck => nameFields(c, ck),
-    changes: () => [['Now', l.name + ' (stays as it is)'], ['Later', prodName(c) + ' when it’s ready for production'], ['Save', 'These choices on the copy’s marker, so other admins see them']],
-    run: () => { each(l.name, x => { x.short = c.short; x.format = c.format; }); log('Set names', w.name, ['Saved the production name for "' + l.name + '"', 'Read the marker back: match']); toast('Saved and verified.'); } }); };
+const nameFields = (v, then) => h('fieldset.names', null, h('legend', null, v.src),
+  h('label', null, 'Name', h('small', null, nameNote(v.src) || 'What {Name} means for this GPO'), h('input', { 'data-n': 'short', value: v.short, autocomplete: 'off', oninput: e => { v.short = e.target.value; then(); } })),
+  gpoVars().map(x => { if (x.type === 'list') v.vals[x.name] ||= items(x)[0]; const set = e => { v.vals[x.name] = e.target.value; then(); };
+    return h('label', null, x.name, h('small', null, 'What {' + x.name + '} means for this GPO'), x.type === 'list' ? h('select', { 'data-n': x.name, onchange: set }, items(x).map(o => h('option', { value: o, selected: v.vals[x.name] === o }, o))) : h('input', { 'data-n': x.name, value: v.vals[x.name] || '', autocomplete: 'off', oninput: set })); }));
+const renamePlan = (l, w) => { const v = vars(l);
+  approve({ title: 'Name for this GPO', label: 'Approve and save', valid: () => varsOk(v) && nameOk(prodName(v)), fields: ck => nameFields(v, ck),
+    changes: () => [['Schema', S.profile.prodGpo + ' (from the profile)'], ['Now', l.name + ' (stays as it is)'], ['Later', prodName(v) + ' when it’s ready for production'], ['Save', 'The name on the copy’s marker, so other admins see it']],
+    run: () => { each(l.name, x => { x.short = v.short; x.vals = v.vals; }); log('Set name', w.name, ['Saved the name for "' + l.name + '"', 'Read the marker back: match']); toast('Saved and verified.'); } }); };
 const copyGpos = (w, start = []) => {
-  const chosen = new Map(), pickIt = n => chosen.set(n, { src: n, short: plain(n), format: startFormat(n) }), names = [...new Set(places(l => l.kind === 'prod', [w]).map(p => p.l.name))];
+  const chosen = new Map(), pickIt = n => chosen.set(n, vars({ src: n })), names = [...new Set(places(l => l.kind === 'prod', [w]).map(p => p.l.name))];
   let t = (w.name.split(' / ')[1]) || '';
   start.forEach(pickIt);
-  const at = n => places(l => l.kind === 'prod' && l.name === n, [w]), cn = n => copyName(n, t, chosen.get(n).short), pn = n => prodName({ ...chosen.get(n), ticket: t });
+  const at = n => places(l => l.kind === 'prod' && l.name === n, [w]), cn = n => copyName(chosen.get(n), t), pn = n => prodName({ ...chosen.get(n), ticket: t });
   const uniq = f => new Set([...chosen.keys()].map(f)).size === chosen.size;
   const details = h('div'), rows = ck => details.replaceChildren(...[...chosen.values()].map(c => nameFields(c, ck)));
   approve({ title: 'Make test copies', label: 'Approve and copy',
-    valid: () => chosen.size && ticketOk(t) && askedOk(S.profile.gpo) && uniq(cn) && uniq(pn) && ![...chosen.keys()].some(n => clash(n, t, chosen.get(n).short) || !nameOk(cn(n)) || !nameOk(pn(n))),
+    valid: () => chosen.size && ticketOk(t) && uniq(cn) && uniq(pn) && ![...chosen.keys()].some(n => !varsOk(chosen.get(n)) || clash(chosen.get(n), t) || !nameOk(cn(n)) || !nameOk(pn(n))),
     fields: ck => h('div', null,
-      h('label', null, 'Ticket', h('small', null, 'Copies with the same ticket are tracked as one change'), h('input', { id: 'cticket', value: t, autocomplete: 'off', oninput: e => { t = e.target.value.trim(); ck(); } })), askFields(S.profile.gpo, ck),
+      h('label', null, 'Ticket', h('small', null, 'Copies with the same ticket are tracked as one change'), h('input', { id: 'cticket', value: t, autocomplete: 'off', oninput: e => { t = e.target.value.trim(); ck(); } })),
       h('fieldset', null, h('legend', null, 'GPOs to copy'), names.map(n => h('label.tick', null, h('input', { type: 'checkbox', checked: chosen.has(n), onchange: e => { e.target.checked ? pickIt(n) : chosen.delete(n); rows(ck); ck(); } }), h('span', null, n, h('small', null, 'On ' + at(n).map(p => p.o.name).join(', ')))))), (rows(ck), details)),
     changes: () => chosen.size ? [...[...chosen.keys()].flatMap(n => [['Create', cn(n)], ['Later', pn(n) + ' when it’s ready for production']]), ['Link', 'Each copy just above its original'], ['Turn off', 'The original’s link on these test OUs. Production isn’t touched.']] : [['Nothing', 'Pick at least one GPO']],
     warn: () => [!uniq(cn) && ['bad', 'Two of these copies would get the same test name.'], !uniq(pn) && ['bad', 'Two of these GPOs would get the same production name.']].filter(Boolean).concat([...chosen.keys()].flatMap(n => {
       const others = places(l => l.kind === 'copy' && l.src === n && l.ticket !== t), here = others.filter(p => p.w === w), away = others.filter(p => p.w !== w);
-      return [clash(n, t, chosen.get(n).short) && ['bad', 'A copy of “' + n + '” for this ticket already exists. Use another ticket or edit the existing copy.'],
+      return [clash(chosen.get(n), t) && ['bad', 'A copy of “' + n + '” for this ticket already exists. Use another ticket or edit the existing copy.'],
         here.length && ['prod', here[0].l.ticket + ' already has a copy of “' + n + '” in this workspace. The new copy starts off so the two don’t mix. Switch between them on the GPOs screen, or turn both on and the higher link wins. To run them at the same time, build a separate workspace.'],
         away.length && ['note', '“' + n + '” is also being changed in ' + away[0].l.ticket + ' (' + away[0].w.name + '). Whoever goes second will need to merge.']].filter(Boolean); })),
     run: () => {
       const made = new Map([...chosen.keys()].map(n => [n, cn(n)]));
-      for (const [n, c] of chosen) for (const { o, l } of at(n)) { o.links.splice(o.links.indexOf(l), 0, L(made.get(n), { kind: 'copy', src: n, short: c.short, format: c.format, ticket: t, by: ME, on: l.on && !o.links.some(x => x.src === n && x.on), enforced: l.enforced })); if (!o.links.some(x => x.src === n && x.on)) continue; l.on = false; }
+      for (const [n, c] of chosen) for (const { o, l } of at(n)) { o.links.splice(o.links.indexOf(l), 0, L(made.get(n), { kind: 'copy', src: n, short: c.short, vals: c.vals, ticket: t, by: ME, on: l.on && !o.links.some(x => x.src === n && x.on), enforced: l.enforced })); if (!o.links.some(x => x.src === n && x.on)) continue; l.on = false; }
       log('Copy GPO', w.name, ['Copied ' + count(chosen.size, 'GPO') + ' with permissions and WMI filters', 'Wrote ' + t + ' and a marker to each Comment', 'Linked the copies and turned off the original links', 'Read the GPOs and links back: match']);
       toast(count(chosen.size, 'copy', 'copies') + ' made and verified. Edit in GPMC.'); } });
 };
@@ -265,18 +269,18 @@ const views = {
         h('div.row.views', null, btn('Copy these steps', () => navigator.clipboard.writeText(text).then(() => toast('Copied.'), () => toast('Your browser blocked the copy.')), 'main'),
           btn('Back to testing', () => approve({ title: 'Put it back in testing', changes: [['Rename', l.name + ' to ' + l.testName], ['Marker', 'Back to test copy']], warn: [['note', 'Only possible while it isn’t linked in production.']], run: () => { const n = l.name, t = l.testName; each(n, x => { x.name = t; delete x.ready; }); S.gpo = t; log('Back to testing', w.name, ['Renamed "' + n + '" to "' + t + '"', 'Read the GPO back: match']); } })))];
     }
-    let seen = false; const c = { src: l.src, ticket: l.ticket, short: l.short ?? plain(l.src), format: l.format ?? startFormat(l.src) }; let ack = !l.stale;
+    let seen = false; const c = vars(l); let ack = !l.stale;
     const out = h('div'), yes = btn('Review and make ready', () => { const old = l.name, name = target(); approve({ title: 'Make ready for production', label: 'Approve and rename',
       changes: [['Back up', old], ['Rename', old + ' to ' + name], ['Comment', l.ticket + ', replaces ' + l.src], ['Links', 'Not changed, in test or production']],
-      run: () => { each(old, x => { x.testName = old; x.name = name; x.short = c.short; x.format = c.format; x.ready = Date.now(); }); S.gpo = name; log('Make ready', w.name, ['Backed up the GPO', 'Renamed "' + old + '" to "' + name + '"', 'Marked it as handed over', 'Read the GPO back: match']); toast('Renamed and verified.'); } }); }, 'main');
+      run: () => { each(old, x => { x.testName = old; x.name = name; x.short = c.short; x.vals = c.vals; x.ready = Date.now(); }); S.gpo = name; log('Make ready', w.name, ['Backed up the GPO', 'Renamed "' + old + '" to "' + name + '"', 'Marked it as handed over', 'Read the GPO back: match']); toast('Renamed and verified.'); } }); }, 'main');
     const target = () => prodName(c);
-    const show = () => { const n = target(), used = !!taken(n) || PROD.some(o => o.links.some(x => x.name === n)), clean = nameOk(n) && askedOk(c.format);
+    const show = () => { const n = target(), used = !!taken(n) || PROD.some(o => o.links.some(x => x.name === n)), clean = nameOk(n) && varsOk(c);
       out.replaceChildren(h('div.pane.test', null, h('p.small', null, 'Test name'), h('p.dn', null, l.name), h('p.small', null, 'Production name'), h('p.dn.big', null, n), h('p.small', null, 'The date is today, the day it’s made ready.')),
-        h('ul.checks', null, [[!used, used ? 'A GPO with this name already exists. Change the name for this one.' : 'No other GPO has this name'], [clean, clean ? 'The name is valid' : 'The name is empty, or has an unknown token or a character that isn’t allowed'], [true, 'Security filtering and WMI filter match the original'], [true, 'The AD and SYSVOL versions match'], [seen, 'You reviewed the differences'], [ack, l.stale ? 'Production changed after you copied it' : 'Production hasn’t changed since you copied it']].map(([ok, t]) => h('li', null, h('span', null, tag(ok ? 'Pass' : 'To do', ok ? 'test' : 'prod')), h('span', null, t)))));
+        h('ul.checks', null, [[!used, used ? 'A GPO with this name already exists. Change the name for this one.' : 'No other GPO has this name'], [clean, clean ? 'The name follows the profile’s schema' : 'The name is empty or has a character that isn’t allowed'], [true, 'Security filtering and WMI filter match the original'], [true, 'The AD and SYSVOL versions match'], [seen, 'You reviewed the differences'], [ack, l.stale ? 'Production changed after you copied it' : 'Production hasn’t changed since you copied it']].map(([ok, t]) => h('li', null, h('span', null, tag(ok ? 'Pass' : 'To do', ok ? 'test' : 'prod')), h('span', null, t)))));
       yes.disabled = used || !clean || !seen || !ack; };
     show();
     return [h('h1', null, 'Get ready for production'), h('p.dim', null, 'Gives the copy its production name and lists the steps. Linking it is up to you, in GPMC.'),
-      h('div.half', null, h('div', null, nameFields(c, () => show()), askFields(c.format, () => show()),
+      h('div.half', null, h('div', null, nameFields(c, () => show()), h('p.small.dim', null, 'Schema from the profile: ' + S.profile.prodGpo),
         h('label.tick', null, h('input', { type: 'checkbox', id: 'seen', onchange: e => { seen = e.target.checked; show(); } }), h('span', null, 'I reviewed the differences. ', link('Compare', () => go('compare')))),
         l.stale && h('label.tick', null, h('input', { type: 'checkbox', id: 'ack', onchange: e => { ack = e.target.checked; show(); } }), h('span', null, 'I added the newer production edit to this copy, or it’s fine to drop it.')),
         h('div.row', null, btn('Cancel', () => go('gpos')), yes)), out)];
@@ -298,7 +302,7 @@ const views = {
           h('div.row', null, ps.length > 1 && btn(on ? 'Use all originals' : 'Use all copies', () => switchTo(ps, !on, t)), btn('Add GPOs', () => copyGpos(ps[0].w)))),
           table(['Copy', 'Attached to', 'In use', ''], ps.map(p => { const c = usesCopy(p), also = [...new Set(copies.filter(x => x.l.src === p.l.src && x.l.ticket !== t).map(x => x.l.ticket))];
             return [[h('strong', null, p.l.name), h('div.small.dim', null, 'Copy of ' + p.l.src), !p.l.ready && h('div.small.dim', null, 'Will become ' + prodName(p.l)), p.l.ready && h('div', null, tag('Ready for production', 'test')), p.l.stale && !p.l.ready && h('div', null, tag('Original changed since', 'prod')), also.length > 0 && h('div', null, tag('Also in ' + also.join(', '), 'prod'))],
-              where(p), h('div', null, inUse(p)), h('div.row', null, btn('Compare', () => go('compare', { gpo: p.l.name, cmp: '' })), btn(p.l.ready ? 'Handoff steps' : 'Get ready', () => go('ready', { gpo: p.l.name })), !p.l.ready && btn('Names', () => renamePlan(p.l, p.w)), !p.l.ready && btn('Edit in GPMC', () => toast('The real app opens the Group Policy editor on this copy.')), btn(c ? 'Use original' : 'Use copy', () => switchTo([p], !c, p.l.name)))]; }))); }),
+              where(p), h('div', null, inUse(p)), h('div.row', null, btn('Compare', () => go('compare', { gpo: p.l.name, cmp: '' })), btn(p.l.ready ? 'Handoff steps' : 'Get ready', () => go('ready', { gpo: p.l.name })), !p.l.ready && btn('Name', () => renamePlan(p.l, p.w)), !p.l.ready && btn('Edit in GPMC', () => toast('The real app opens the Group Policy editor on this copy.')), btn(c ? 'Use original' : 'Use copy', () => switchTo([p], !c, p.l.name)))]; }))); }),
       list.some(w => w.loose?.length) && [h('h2', null, 'Copies not attached to anything'), table(['Copy', 'Workspace'], list.flatMap(w => (w.loose || []).map(x => [h('strong', null, x.name), link(w.name, () => go('workspace', { open: w.id, sel: w.source }))])))],
       h('h2', null, 'Everything attached'),
       h('div.half', null, h('label', null, 'Search', h('input', { id: 'gq', type: 'search', value: S.gq || '', placeholder: 'GPO or OU name', oninput: e => { S.gq = e.target.value; fill(); } })),
@@ -433,7 +437,7 @@ const views = {
     const p = S.draft ||= clone(S.profile), out = h('div.pane.test');
     const save = btn('Save profile', () => { S.profile = clone(p); S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
     const discard = btn('Discard changes', () => { S.draft = null; draw(); });
-    const FIELDS = { path: 'Area name', gpo: 'Test copy name', prodGpo: 'Company format' };
+    const FIELDS = { path: 'Area name', gpo: 'Test GPO name', prodGpo: 'Production GPO name' };
     const usable = f => [...TOKENS.filter(t => t.use.includes(f)), ...p.tokens].map(t => t.name);
     const usedIn = k => Object.keys(FIELDS).filter(f => p[f].includes('{' + k + '}')).map(f => FIELDS[f]);
     const errs = h('p.small', { role: 'status' });
@@ -460,7 +464,7 @@ const views = {
         h('p.dn', null, sib ? top + ',OU=Test,OU=Office,OU=Workstations,OU=Company,' + DOMAIN : top + ',' + p.boundary),
         tree(sib ? ous.slice(3).map(o => ({ ...o, d: o.d - 3 })) : ous),
         h('p.small', null, sib ? 'Policy from Office and above is inherited from production. Register one boundary for each branch.' : 'The OUs above Sales are rebuilt with their links, so policy matches.'),
-        h('h2', null, 'GPO names, if done today'), h('p.small', null, 'Copying ' + sample.src), ...[['Test copy', p.gpo], ['Suggested production name', startFormat(sample.src, p)]].flatMap(([k, f]) => [h('p.small', null, k), h('p.dn', null, expand(f, sample, p))]));
+        h('h2', null, 'GPO names, if done today'), h('p.small', null, 'Copying ' + sample.src), ...[['Test copy', p.gpo], ['Production', p.prodGpo]].flatMap(([k, f]) => [h('p.small', null, k), h('p.dn', null, expand(f, sample, p))]));
     };
     const sample = { ticket: 'CHG0042007', src: 'C-Workstation Security-2025', ou: 'Sales', sample: true };
     const list = h('div');
@@ -494,8 +498,7 @@ const views = {
         pattern('path', 'Click a token to insert it, or type your own text around it'),
         h('label.tick', null, h('input', { type: 'checkbox', id: 'p-tick', checked: p.perTicket, onchange: e => { p.perTicket = e.target.checked; show(); } }), h('span', null, 'Put each ticket in its own OU')),
         pattern('gpo', 'Include {Ticket} so two changes can copy the same GPO'), 
-        h('label', null, 'Production names start as', h('small', null, 'Only a suggestion. Every GPO keeps its own name, and you can change it when you copy it or later.'), h('select', { id: 'p-prodMode', onchange: e => { p.prodMode = e.target.value; show(); } }, [['original', 'The original’s name with a new date'], ['pattern', 'The company format below']].map(([v, t]) => h('option', { value: v, selected: p.prodMode === v }, t)))),
-        pattern('prodGpo', 'Used only if you picked the company format above'),
+        pattern('prodGpo', 'Every GPO made ready for production is named this way. Admins fill in {Name}, not the format.'),
         h('label', null, 'Date format', h('small', null, 'Used for every {Date}. Pick one or type your own: yyyy or yy, MM, MMM or MMMM, dd.'), h('input', { id: 'p-dateFormat', list: 'dates', value: p.dateFormat, autocomplete: 'off', oninput: e => { p.dateFormat = e.target.value; show(); } }), h('datalist', { id: 'dates' }, PRESETS.map(f => h('option', { value: f }, stampDate(new Date(), f))))),
         h('fieldset', null, h('legend', null, 'Labels for {Scope}'), h('div.three', null, [['computer', 'Computer only'], ['user', 'User only'], ['both', 'Both']].map(([k, t]) => h('label', null, t, h('input', { id: 'p-scope-' + k, value: p.scope[k], autocomplete: 'off', oninput: e => { p.scope[k] = e.target.value; show(); } }))))),
         field('Ticket format', 'ticket', 'A regular expression'),

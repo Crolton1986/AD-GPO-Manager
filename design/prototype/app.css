@@ -94,3 +94,6 @@ fieldset label.tick{margin:0 0 8px}legend{font-weight:600;padding:0 4px}
 .change tr:last-child td{border:0}
 .gpos{font-size:14px;padding-bottom:6px}.gpos .prod{color:var(--prod)}.gpos .copy{color:var(--test);font-weight:600}.gpos .offlink{color:var(--dim);font-weight:400}
 ul.wide li{grid-template-columns:minmax(0,1fr) auto}
+h3{font-size:16px;margin:14px 0 2px}.views{margin:6px 0 16px}.views [aria-pressed=true]{background:var(--test-bg);color:var(--test);border-color:var(--test);font-weight:600}
+.pane tr.hit td{background:var(--bg);font-weight:600}.pane td{padding-left:8px;overflow-wrap:anywhere}.dn.big{font-size:19px;font-weight:600}
+main ol:not(.steps) li{margin-bottom:6px;max-width:75ch}

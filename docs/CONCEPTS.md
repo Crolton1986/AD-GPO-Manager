@@ -42,7 +42,8 @@ A policy can make the tool stricter, but no policy value can relax an invariant.
 
 1. Every OU write lands inside a registered boundary. That includes linking and
    unlinking GPOs, which only works on test OUs.
-2. Production GPOs are read and linked, never edited or deleted.
+2. Production GPOs are read and linked, never edited or deleted. A copy that's been
+   made ready for production counts as one.
 3. The tool never deletes a user, computer, group, or anything else it didn't
    create. It never moves any object, including OUs. There's no code path for
    either.
@@ -131,7 +132,9 @@ What the UI saves looks like this:
     "maxOUs": 200
   },
   "naming": {
-    "gpoCopy": "TEST-{Ticket}-{SourceName}",
+    "gpoCopy": "TEST-{Ticket}-{Name}-{Date}",
+    "gpoProduction": "{Name}-{Date}",
+    "dateFormat": "yyyyMMdd",
     "scope": { "computer": "C", "user": "U", "both": "CU" }
   },
   "ticket": { "requiredFor": ["build", "copyGpo", "cleanup"], "pattern": "^CHG\\d{7}$" },
@@ -139,6 +142,12 @@ What the UI saves looks like this:
   "cleanup": { "holdDays": 14, "expireAfterDays": 90, "backupGpo": true }
 }
 ```
+
+Every `{Date}` uses the profile's one date format, in test and production names
+alike. With `yyyyMMdd`, December 22, 2026 is `20261222`. In a test name it's the day
+the copy was made; in a production name it's the day the GPO was made ready. `{Name}`
+is the original's name with the date and scope prefix removed, so dates don't pile
+up. `{Scope}` is C, U or CU, from which halves of the GPO are enabled.
 
 Naming tokens come from a fixed list. Unknown tokens fail validation, values are
 DN-escaped, and ticket patterns run with a timeout so a bad regex can't hang the
@@ -197,6 +206,43 @@ as a workspace, while the rest of the workspace stays in use.
 
 The GPOs screen lists changes in progress, then every GPO attached to a test OU and
 where. A workspace shows the GPOs under each OU, and what the selected OU inherits.
+
+### Comparing a copy with production
+
+`Get-GPOReport` exports any GPO as HTML or XML, and the tool uses both.
+
+- **Differences** comes from the XML, compared setting by setting. It shows three
+  values: when copied, production now, and the test copy. That separates what you
+  changed from what someone changed in production since. The tool saves the first
+  report when it makes the copy; without it, only the other two are compared.
+- **Full reports** shows the two HTML reports side by side, the same ones GPMC makes.
+  They contain scripts, so they load in a sandboxed frame with scripts off.
+
+GUIDs, timestamps, version numbers and links always differ, so they're listed apart
+from settings. Security filtering, delegation, the WMI filter and enabled halves are
+compared too. If the tool finds a section it can't read, it shows the raw difference
+and says so. It never reports a match it couldn't check.
+
+### Getting a copy ready for production
+
+The tool prepares a GPO for production but never links it there.
+
+Before it can be made ready: the differences have been reviewed, any newer production
+edit has been dealt with, the new name is free and fits the format, filtering matches
+the original, and the AD and SYSVOL versions agree.
+
+The run backs up the copy, renames it to the production format, removes any cleanup
+group added to its permissions, and puts the ticket and the name of the GPO it
+replaces in the Comment. The marker changes to "handed over". It's the same GPO, so
+what was tested is exactly what goes live.
+
+The admin then gets a handoff sheet: the production OUs where the current GPO is
+linked, with position and enforcement, and the steps to follow in GPMC. The old GPO
+stays in place with its link off, as the way back.
+
+After handoff the tool won't edit or delete the GPO, and purging the workspace leaves
+it alone. "Back to testing" reverses the rename, only while nothing outside the
+workspace links to it.
 
 ## 7. How a run works
 
@@ -410,7 +456,7 @@ window stays visible so startup errors are readable.
 
 Every task happens in the UI; the launcher is the only thing run by hand.
 
-Setup wizard, Workspaces, GPOs, Build (pick source, preview, approve), Workspace detail
+Setup wizard, Workspaces, GPOs, Compare, Get ready for production, Build (pick source, preview, approve), Workspace detail
 (tree with ORIGINAL and COPY markers, link and unlink, parity), Cleanup, Runs,
 Profiles.
 
@@ -435,7 +481,11 @@ tested before anything *can*.
 - Ownership is a marker in AD, so any admin with the rights can clean up. Run logs
   stay local to each admin.
 - `mirror` and `sibling` layouts ship first, `flatten` later.
+- Copies are compared with production, then renamed and handed off. The tool never
+  links to production.
+- One date format per profile, `yyyyMMdd` by default.
 - 14-day hold by default, never less than 1.
 
-Still to prove in a lab: `Copy-GPO -CopyAcl` with delegated rights, marker length
+Still to prove in a lab: which report sections the comparison can read,
+`Copy-GPO -CopyAcl` with delegated rights, marker length
 and where it's writable, and the `runas` launch.

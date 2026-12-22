@@ -90,10 +90,14 @@ const seed = () => {
     ],
     profile: { version: 1, name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Scope}-{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
       tokens: [{ name: 'Site', type: 'fixed', value: 'HQ' }, { name: 'Team', type: 'list', value: 'Desktop, Server' }], ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
+    git: { on: true, url: 'https://git.example.com/it/gpo-approvals.git', branch: 'main' },
+    reviews: [{ ticket: 'CHG0041822', state: 'Approved', by: 'EXAMPLE\\admin2', items: { 'Sales Desktop': 1, 'Mapped Drives': 1 } }, { ticket: 'CHG0041955', state: 'Waiting', items: { 'Marketing Apps': 1, 'Workstation Security': 1 } }],
+    drift: [{ name: 'Office Lock Screen-20240820', what: '“Screen saver timeout” is 900 seconds. The approved value is 600.', at: +day(-1) }],
     page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
   };
 };
 S = seed();
+S.ws.forEach(w => w.ous.forEach(o => o.links.forEach(l => { if (l.kind === 'copy') l.rev = 1; })));
 
 // A short fingerprint so two people can tell if their profiles match. The real app uses SHA-256.
 const print = p => { const { version, ...x } = p; let n = 2166136261; const t = JSON.stringify(x, (k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v); for (let i = 0; i < t.length; i++) n = Math.imul(n ^ t.charCodeAt(i), 16777619); return (n >>> 0).toString(16).padStart(8, '0'); };
@@ -257,7 +261,7 @@ const copyGpos = (w, start = []) => {
         away.length && ['note', '“' + n + '” is also being changed in ' + away[0].l.ticket + ' (' + away[0].w.name + '). Whoever goes second will need to merge.']].filter(Boolean); })),
     run: () => {
       const made = new Map([...chosen.keys()].map(n => [n, cn(n)]));
-      for (const [n, c] of chosen) for (const { o, l } of at(n)) { o.links.splice(o.links.indexOf(l), 0, L(made.get(n), { kind: 'copy', src: n, short: c.short, vals: c.vals, ticket: t, by: ME, on: l.on && !o.links.some(x => x.src === n && x.on), enforced: l.enforced })); if (!o.links.some(x => x.src === n && x.on)) continue; l.on = false; }
+      for (const [n, c] of chosen) for (const { o, l } of at(n)) { o.links.splice(o.links.indexOf(l), 0, L(made.get(n), { kind: 'copy', src: n, short: c.short, vals: c.vals, rev: 1, ticket: t, by: ME, on: l.on && !o.links.some(x => x.src === n && x.on), enforced: l.enforced })); if (!o.links.some(x => x.src === n && x.on)) continue; l.on = false; }
       log('Copy GPO', w.name, ['Copied ' + count(chosen.size, 'GPO') + ' with permissions and WMI filters', 'Wrote ' + t + ' and a marker to each Comment', 'Linked the copies and turned off the original links', 'Read the GPOs and links back: match']);
       toast(count(chosen.size, 'copy', 'copies') + ' made and verified. Edit in GPMC.'); } });
 };
@@ -280,7 +284,45 @@ const findCopy = () => places(l => l.kind === 'copy' && l.name === S.gpo, active
 const prodPlaces = l => PROD.flatMap((o, i) => o.links.map((x, k) => ({ dn: dnOf(PROD, i, DOMAIN), x, k }))).filter(p => p.x.name === l.src);
 const each = (name, fn) => S.ws.forEach(w => [...w.ous.flatMap(o => o.links), ...(w.loose || [])].filter(l => l.name === name).forEach(fn));
 
+// Sample: pretend the person changed something in GPMC, so its content no longer matches a review.
+const editGpo = l => { each(l.name, x => { x.rev = (x.rev || 1) + 1; x.edited = true; }); draw(); toast('The real app opens the Group Policy editor. Pretend you just changed a setting.'); };
+const review = t => S.reviews.find(x => x.ticket === t);
+// What the approval covers is the content, so any later edit cancels it.
+const approval = l => { const v = review(l.ticket), key = plain(l.src); return !v || !(key in v.items) ? 'Not submitted' : v.items[key] !== l.rev ? 'Changed since submitted' : v.state === 'Approved' ? 'Approved' : 'Waiting for approval'; };
+const approvalTag = x => tag(x, x === 'Approved' ? 'test' : x === 'Waiting for approval' ? 'off' : 'prod');
+const ticketCopies = t => [...new Map(places(l => l.kind === 'copy' && l.ticket === t && !l.ready, active()).map(p => [p.l.name, p.l])).values()];
+const submit = t => { const ls = ticketCopies(t);
+  approve({ title: 'Submit ' + t + ' for review', label: 'Approve and submit',
+    changes: [['Push', count(ls.length, 'GPO') + ' to the branch change/' + t], ...ls.map(l => [plain(l.src), 'XML report for reviewers, and a full backup']), ['Check', 'No saved passwords found in these GPOs'], ['Next', 'Open the pull request in your Git service. Someone else approves it there.']],
+    warn: [['note', 'Anyone who can read the repo can read these settings.']],
+    run: () => { S.reviews = S.reviews.filter(x => x.ticket !== t); S.reviews.unshift({ ticket: t, state: 'Waiting', items: Object.fromEntries(ls.map(l => [plain(l.src), l.rev])) }); log('Submit for review', t, ['Exported ' + count(ls.length, 'GPO'), 'Checked for saved passwords: none', 'Pushed change/' + t, 'Read the branch back: match']); toast('Pushed. Now open the pull request.'); } }); };
+
 const views = {
+  approvals: () => {
+    const g = S.git;
+    if (!g.on) {
+      let url = g.url, priv = false; const err = h('p.small', { role: 'status' });
+      const yes = btn('Connect', () => approve({ title: 'Connect approvals', changes: [['Repo', url], ['From now on', 'Get ready needs an approved pull request'], ['Profile', 'Comes from the repo, and changes need a pull request too']], run: () => { Object.assign(g, { on: true, url }); S.draft = null; log('Connect Git', url, ['Checked that the repo isn’t public', 'Read the main branch']); toast('Connected.'); } }), 'main');
+      const check = () => { const ok = /^(https:\/\/|ssh:\/\/|git@)[\w.@:\/~-]+$/.test(url); err.textContent = ok ? '' : 'Use an https:// or SSH address.'; yes.disabled = !ok || !priv; };
+      check();
+      return [h('h1', null, 'Approvals'), h('p', null, 'Optional. Connect a Git repo, and every GPO needs an approved pull request before it can be made ready for production. It works with GitHub, Azure DevOps, GitLab or any other Git server.'),
+        h('div.half', null, h('div', null, h('label', null, 'Repo address', h('input', { id: 'giturl', value: url, autocomplete: 'off', oninput: e => { url = e.target.value.trim(); check(); } })),
+          h('label.tick', null, h('input', { type: 'checkbox', id: 'priv', onchange: e => { priv = e.target.checked; check(); } }), h('span', null, 'This repo is private and only for GPOs')), err, yes),
+          h('div.pane', null, h('h2', null, 'Set this up in your Git service first'), h('ul', null, ['A private repo, separate from everything else', 'A rule on main that blocks direct pushes', 'At least one approval, from someone other than the author', 'Approvals reset when new commits are pushed'].map(x => h('li', null, x)))))];
+    }
+    const tickets = [...new Set(places(l => l.kind === 'copy' && !l.ready, active()).map(p => p.l.ticket))].sort();
+    return [h('div.head', null, h('div', null, h('h1', null, 'Approvals'), h('p.dim', null, 'Connected to ', h('code', null, g.url), ', branch ' + g.branch + '.')),
+        h('div.row', null, btn('Check for updates', () => toast('Up to date with ' + g.branch + '.')), btn('Disconnect', () => approve({ title: 'Disconnect approvals', kill: true, label: 'Disconnect', changes: [['Get ready', 'Stops needing an approved pull request'], ['Repo', 'Not changed'], ['Profile', 'You keep the current one']], run: () => { g.on = false; S.profRev = null; log('Disconnect Git', g.url, ['Approvals turned off on this machine']); } })))),
+      h('h2', null, 'Pull requests'), (tickets.length || S.profRev) ? table(['Change', 'What’s in it', 'Status', ''], [
+        ...(S.profRev ? [[h('strong', null, 'Profile'), 'Fingerprint ' + print(S.profRev), approvalTag('Waiting for approval'), btn('Sample: approve and merge', () => { if (JSON.stringify(S.draft) === JSON.stringify(S.profile)) S.draft = null; S.profile = S.profRev; S.profRev = null; S.build.step = 1; draw(); toast('Merged. The app pulled the new profile.'); })]] : []),
+        ...tickets.map(t => { const ls = ticketCopies(t), st = ls.map(approval), v = review(t), stale = st.some(x => x === 'Not submitted' || x === 'Changed since submitted');
+          return [h('strong', null, t), ls.map((l, i) => h('div.row', null, plain(l.src), approvalTag(st[i]))), v ? v.state === 'Approved' ? stale ? tag('Needs another review', 'prod') : tag('Merged', 'test') : tag('Open', 'off') : tag('No pull request', 'off'),
+            h('div.row', null, stale && btn(v ? 'Submit again' : 'Submit for review', () => submit(t), 'main'), v && v.state !== 'Approved' && !stale && btn('Sample: approve and merge', () => { v.state = 'Approved'; v.by = 'EXAMPLE\\admin2'; draw(); toast('Pretend a teammate approved it in your Git service.'); }))]; })])
+        : h('p.note', null, 'Nothing to review.'),
+      h('h2', null, 'Production changes nobody approved'), S.drift.length ? [h('p.dim', null, 'These don’t match the approved version in the repo. The app only reports this. Fix it in GPMC, or submit the change so it gets reviewed.'),
+        table(['GPO', 'What’s different', 'Noticed', ''], S.drift.map(d => [h('strong', null, d.name), d.what, fmt(d.at), btn('Submit for review', () => approve({ title: 'Submit the production version', changes: [['Push', d.name + ' as it is now, for review'], ['Production', 'Not changed']], run: () => { S.drift = S.drift.filter(x => x !== d); log('Submit for review', d.name, ['Exported the production GPO', 'Pushed it for review']); toast('Pushed for review.'); } }))]))] : h('p.note', null, 'Every production GPO matches what was approved.')];
+  },
+
   compare: () => {
     const p = findCopy(); if (!p) return views.gpos();
     const { l } = p, rows = settings(l), diff = rows.filter(x => !verdict(x).startsWith('Same')), side = S.cmp === 'full';
@@ -311,20 +353,20 @@ const views = {
           btn('Back to testing', () => approve({ title: 'Put it back in testing', changes: [['Rename', l.name + ' to ' + l.testName], ['Marker', 'Back to test copy']], warn: [['note', 'Only possible while it isn’t linked in production.']], run: () => { const n = l.name, t = l.testName; each(n, x => { x.name = t; delete x.ready; }); S.gpo = t; log('Back to testing', w.name, ['Renamed "' + n + '" to "' + t + '"', 'Read the GPO back: match']); } })))];
     }
     let seen = false; const c = vars(l); let ack = !l.stale;
-    const out = h('div'), yes = btn('Review and make ready', () => { const old = l.name, name = target(); approve({ title: 'Make ready for production', label: 'Approve and rename',
+    const out = h('div'), signed = !S.git.on || approval(l) === 'Approved', yes = btn('Review and make ready', () => { const old = l.name, name = target(); approve({ title: 'Make ready for production', label: 'Approve and rename',
       changes: [['Back up', old], ['Rename', old + ' to ' + name], ['Comment', l.ticket + ', replaces ' + l.src], ['Links', 'Not changed, in test or production']],
       run: () => { each(old, x => { x.testName = old; x.name = name; x.short = c.short; x.vals = c.vals; x.ready = Date.now(); }); S.gpo = name; log('Make ready', w.name, ['Backed up the GPO', 'Renamed "' + old + '" to "' + name + '"', 'Marked it as handed over', 'Read the GPO back: match']); toast('Renamed and verified.'); } }); }, 'main');
     const target = () => prodName(c);
     const show = () => { const n = target(), used = !!taken(n) || PROD.some(o => o.links.some(x => x.name === n)), clean = nameOk(n) && varsOk(c);
       out.replaceChildren(h('div.pane.test', null, h('p.small', null, 'Test name'), h('p.dn', null, l.name), h('p.small', null, 'Production name'), h('p.dn.big', null, n), h('p.small', null, 'The date is today, the day it’s made ready.')),
-        h('ul.checks', null, [[!used, used ? 'A GPO with this name already exists. Change the name for this one.' : 'No other GPO has this name'], [clean, clean ? 'The name follows the profile’s schema' : 'The name is empty or has a character that isn’t allowed'], [true, 'Security filtering and WMI filter match the original'], [true, 'The AD and SYSVOL versions match'], [seen, 'You reviewed the differences'], [ack, l.stale ? 'Production changed after you copied it' : 'Production hasn’t changed since you copied it']].map(([ok, t]) => h('li', null, h('span', null, tag(ok ? 'Pass' : 'To do', ok ? 'test' : 'prod')), h('span', null, t)))));
-      yes.disabled = used || !clean || !seen || !ack; };
+        h('ul.checks', null, [[!used, used ? 'A GPO with this name already exists. Change the name for this one.' : 'No other GPO has this name'], [clean, clean ? 'The name follows the profile’s schema' : 'The name is empty or has a character that isn’t allowed'], [true, 'Security filtering and WMI filter match the original'], [true, 'The AD and SYSVOL versions match'], [seen, 'You reviewed the differences'], ...(S.git.on ? [[signed, signed ? 'Pull request approved by ' + review(l.ticket).by + ', and nothing changed since' : 'Pull request: ' + approval(l).toLowerCase()]] : []), [ack, l.stale ? 'Production changed after you copied it' : 'Production hasn’t changed since you copied it']].map(([ok, t]) => h('li', null, h('span', null, tag(ok ? 'Pass' : 'To do', ok ? 'test' : 'prod')), h('span', null, t)))));
+      yes.disabled = used || !clean || !seen || !ack || !signed; };
     show();
     return [h('h1', null, 'Get ready for production'), h('p.dim', null, 'Gives the copy its production name and lists the steps. Linking it is up to you, in GPMC.'),
       h('div.half', null, h('div', null, nameFields(c, () => show()), h('p.small.dim', null, 'Schema from the profile: ' + S.profile.prodGpo),
         h('label.tick', null, h('input', { type: 'checkbox', id: 'seen', onchange: e => { seen = e.target.checked; show(); } }), h('span', null, 'I reviewed the differences. ', link('Compare', () => go('compare')))),
         l.stale && h('label.tick', null, h('input', { type: 'checkbox', id: 'ack', onchange: e => { ack = e.target.checked; show(); } }), h('span', null, 'I added the newer production edit to this copy, or it’s fine to drop it.')),
-        h('div.row', null, btn('Cancel', () => go('gpos')), yes)), out)];
+        h('div.row', null, btn('Cancel', () => go('gpos')), !signed && btn('Go to Approvals', () => go('approvals')), yes)), out)];
   },
 
   gpos: () => {
@@ -340,10 +382,10 @@ const views = {
       h('h2', null, 'Changes in progress'), !tickets.length && h('p.note', null, 'No copies yet. Open a workspace and choose Copy GPOs.'),
       tickets.map(t => { const ps = copies.filter(p => p.l.ticket === t), on = ps.some(usesCopy);
         return h('section.pane.change', null, h('div.head', null, h('h2', null, t, ' ', h('span.dim.small', null, count(new Set(ps.map(p => p.l.name)).size, 'GPO'))),
-          h('div.row', null, ps.length > 1 && btn(on ? 'Use all originals' : 'Use all copies', () => switchTo(ps, !on, t)), btn('Add GPOs', () => copyGpos(ps[0].w)))),
+          h('div.row', null, S.git.on && ps.some(p => !p.l.ready && ['Not submitted', 'Changed since submitted'].includes(approval(p.l))) && btn('Submit for review', () => submit(t), 'main'), ps.length > 1 && btn(on ? 'Use all originals' : 'Use all copies', () => switchTo(ps, !on, t)), btn('Add GPOs', () => copyGpos(ps[0].w)))),
           table(['Copy', 'Attached to', 'In use', ''], ps.map(p => { const c = usesCopy(p), also = [...new Set(copies.filter(x => x.l.src === p.l.src && x.l.ticket !== t).map(x => x.l.ticket))];
-            return [[h('strong', null, p.l.name), h('div.small.dim', null, 'Copy of ' + p.l.src), !p.l.ready && h('div.small.dim', null, 'Will become ' + prodName(p.l)), p.l.ready && h('div', null, tag('Ready for production', 'test')), p.l.stale && !p.l.ready && h('div', null, tag('Original changed since', 'prod')), also.length > 0 && h('div', null, tag('Also in ' + also.join(', '), 'prod'))],
-              where(p), h('div', null, inUse(p)), h('div.row', null, btn('Compare', () => go('compare', { gpo: p.l.name, cmp: '' })), btn(p.l.ready ? 'Handoff steps' : 'Get ready', () => go('ready', { gpo: p.l.name })), !p.l.ready && btn('Name', () => renamePlan(p.l, p.w)), !p.l.ready && btn('Edit in GPMC', () => toast('The real app opens the Group Policy editor on this copy.')), btn(c ? 'Use original' : 'Use copy', () => switchTo([p], !c, p.l.name)))]; }))); }),
+            return [[h('strong', null, p.l.name), h('div.small.dim', null, 'Copy of ' + p.l.src), !p.l.ready && h('div.small.dim', null, 'Will become ' + prodName(p.l)), p.l.ready && h('div', null, tag('Ready for production', 'test')), S.git.on && !p.l.ready && h('div', null, approvalTag(approval(p.l))), p.l.stale && !p.l.ready && h('div', null, tag('Original changed since', 'prod')), also.length > 0 && h('div', null, tag('Also in ' + also.join(', '), 'prod'))],
+              where(p), h('div', null, inUse(p)), h('div.row', null, btn('Compare', () => go('compare', { gpo: p.l.name, cmp: '' })), btn(p.l.ready ? 'Handoff steps' : 'Get ready', () => go('ready', { gpo: p.l.name })), !p.l.ready && btn('Name', () => renamePlan(p.l, p.w)), !p.l.ready && btn('Edit in GPMC', () => editGpo(p.l)), btn(c ? 'Use original' : 'Use copy', () => switchTo([p], !c, p.l.name)))]; }))); }),
       list.some(w => w.loose?.length) && [h('h2', null, 'Copies not attached to anything'), table(['Copy', 'Workspace'], list.flatMap(w => (w.loose || []).map(x => [h('strong', null, x.name), link(w.name, () => go('workspace', { open: w.id, sel: w.source }))])))],
       h('h2', null, 'Everything attached'),
       h('div.half', null, h('label', null, 'Search', h('input', { id: 'gq', type: 'search', value: S.gq || '', placeholder: 'GPO or OU name', oninput: e => { S.gq = e.target.value; fill(); } })),
@@ -432,7 +474,7 @@ const views = {
           o.links.some(l => l.kind === 'prod') && h('p.note.prod', null, 'Original means the real production GPO. Editing one in GPMC changes production. Make a test copy instead.'),
           o.links.length ? h('ul.checks', { id: 'links' }, o.links.map((l, k) => { const li = h('li', null, h('strong', null, String(k + 1)),
             h('div', null, h('div.row', null, h('strong', null, l.name), tag(l.kind === 'copy' ? 'Copy' : 'Original', l.kind === 'copy' ? 'test' : 'prod'), l.ticket && tag(l.ticket, 'off'), l.ready && tag('Ready for production', 'test'), l.stale && !l.ready && tag('Original changed since', 'prod'), l.enforced && tag('Enforced', 'off'), !l.on && tag('Link off', 'off')),
-              live && h('div.row.acts', null, l.kind === 'prod' ? btn('Make test copy', () => copyGpos(w, [l.name])) : [btn('Compare', () => go('compare', { gpo: l.name, cmp: '' })), !l.ready && btn('Edit in GPMC', () => toast('The real app opens the Group Policy editor on this copy.'))],
+              live && h('div.row.acts', null, l.kind === 'prod' ? btn('Make test copy', () => copyGpos(w, [l.name])) : [btn('Compare', () => go('compare', { gpo: l.name, cmp: '' })), !l.ready && btn('Edit in GPMC', () => editGpo(l))],
                 btn(l.on ? 'Turn off' : 'Turn on', () => flip(k)), btn('Unlink', () => unlink(k)), btn('↑', () => move(k, -1), '', { disabled: !k, 'aria-label': 'Move ' + l.name + ' up' }), btn('↓', () => move(k, 1), '', { disabled: k === o.links.length - 1, 'aria-label': 'Move ' + l.name + ' down' })))); li.style.gridTemplateColumns = '20px minmax(0,1fr)'; return li; })) : h('p.dim', null, 'No GPOs are linked here.'),
           inherited.length > 0 && [h('h2', null, 'Inherited from OUs above'), h('ul.checks.wide', null, inherited.map(({ l, from }) => h('li', null, h('span', null, l.name, ' ', l.kind === 'copy' ? tag('Copy', 'test') : tag('Original', 'prod'), ' ', l.enforced && tag('Enforced', 'off')), h('span.dim', null, from))))],
           w.loose?.length > 0 && [h('h2', null, 'Copies not linked anywhere'), h('p', null, w.loose.map(x => x.name).join(', ')), h('p.small.dim', null, 'Still part of this workspace. Link them again, or they’ll be removed when it’s purged.')],
@@ -477,7 +519,7 @@ const views = {
   profile: () => {
     // Unsaved edits live in S.draft, so they survive a look at another screen.
     const p = S.draft ||= clone(S.profile), out = h('div.pane.test');
-    const save = btn('Save profile', () => { S.profile = { ...clone(p), version: Math.max(p.version, S.profile.version) + 1 }; S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
+    const save = btn(S.git.on ? 'Submit for review' : 'Save profile', () => { if (S.git.on) { S.profRev = { ...clone(p), version: S.profile.version + 1 }; S.draft = null; log('Submit for review', 'Profile', ['Pushed the new profile', 'Read the branch back: match']); draw(); toast('Pushed. It applies once the pull request is merged.'); return; } S.profile = { ...clone(p), version: Math.max(p.version, S.profile.version) + 1 }; S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
     const discard = btn('Discard changes', () => { S.draft = null; draw(); });
     const FIELDS = { path: 'Area name', gpo: 'Test GPO name', prodGpo: 'Production GPO name' };
     const usable = f => [...TOKENS.filter(t => t.use.includes(f)), ...p.tokens].map(t => t.name);
@@ -533,7 +575,8 @@ const views = {
     const field = (label, k, hint, type = 'text') => h('label', null, label, hint && h('small', null, hint), h('input', { id: 'p-' + k, type, min: type === 'number' && 1, value: p[k], autocomplete: 'off', oninput: e => { p[k] = type === 'number' ? +e.target.value : e.target.value; show(); } }));
     show(); setTimeout(chips);
     return [h('div.head', null, h('div', null, h('h1', null, 'Profile'), h('p.dim', null, 'How your company lays out and names test OUs. The safety rules aren’t here because they can’t be changed.'), h('p.small', null, 'Fingerprint ', h('code', null, print(S.profile)), '. If a teammate’s fingerprint is different, so is their profile.')),
-      h('div.row', null, btn('Import', importProfile), btn('Export', exportProfile))),
+      h('div.row', null, !S.git.on && btn('Import', importProfile), btn('Export', exportProfile))),
+      S.git.on && h('p.note', null, S.profRev ? 'A profile change is waiting for approval. This is still the approved one. ' : 'This profile comes from your Git repo, so changes need a pull request. ', link('Approvals', () => go('approvals'))),
       h('div.half', null, h('div', null,
         field('Profile name', 'name'), field('Test boundary', 'boundary', 'The tool can’t write anywhere outside this OU'),
         h('label', null, 'Layout', h('select', { id: 'p-strategy', onchange: e => { p.strategy = e.target.value; show(); } }, [['mirror', 'Mirror production under the test boundary'], ['sibling', 'Test OU next to production']].map(([v, t]) => h('option', { value: v, selected: p.strategy === v }, t)))),
@@ -550,7 +593,7 @@ const views = {
   },
 };
 
-const NAV = [['workspaces', 'Workspaces'], ['gpos', 'GPOs'], ['build', 'Build'], ['cleanup', 'Cleanup'], ['runs', 'Runs'], ['profile', 'Profile']];
+const NAV = [['workspaces', 'Workspaces'], ['gpos', 'GPOs'], ['build', 'Build'], ['cleanup', 'Cleanup'], ['approvals', 'Approvals'], ['runs', 'Runs'], ['profile', 'Profile']];
 function draw() {
   $('#who').textContent = 'Running as ' + ME + ' on DC01.example.com';
   const at = { workspace: 'workspaces', compare: 'gpos', ready: 'gpos' }[S.page] || S.page;

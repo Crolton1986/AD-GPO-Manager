@@ -312,6 +312,61 @@ After handoff the tool won't edit or delete the GPO, and purging the workspace l
 it alone. "Back to testing" reverses the rename, only while nothing outside the
 workspace links to it.
 
+### Approvals through Git (optional)
+
+Off by default. When a repo is connected, a GPO can't be made ready for production
+until a pull request with exactly that content has been approved and merged. The
+profile moves into the repo too, and changing it takes a pull request.
+
+```
+profile.json
+gpos/<scope>-<name>/
+  report.xml      from Get-GPOReport, cleaned up so diffs show only real changes
+  backup/         from Backup-GPO, for restoring
+  info.json       ticket, who submitted it, which GPO it replaces, content hash
+```
+
+The report is for people to review. It can't be turned back into a GPO, which is why
+the backup sits next to it. The folder name leaves out the date, so a pull request
+shows the new version against the one it replaces.
+
+1. **Submit for review** exports every copy under one ticket and pushes a branch,
+   `change/<ticket>`. One ticket is one pull request.
+2. The admin opens the pull request in their Git service, and someone else approves it.
+3. The app fetches `main` and compares content hashes. A match unlocks Get ready.
+4. Editing a copy after approval changes its hash and locks it again.
+
+The hash covers settings, security filtering, the WMI filter and enabled halves. It
+leaves out names, comments, GUIDs, dates, links and the cleanup group, since Get ready
+changes some of those itself.
+
+**The app uses only plain Git:** it pushes branches and reads `main`. It has no API
+tokens and never approves or merges, so any Git server works. Who may approve is
+enforced by branch rules there: no direct pushes to `main`, an approval from someone
+other than the author, and approvals reset by new commits. The app can't check those
+rules, so the setup screen lists them.
+
+**It monitors production.** The app compares production GPOs with `main` and lists any
+that differ. A newly merged version that isn't live yet is shown as pending, not as an
+unapproved change. The app reports and never corrects production. It can't stop someone
+editing in GPMC; it can only make sure that gets noticed.
+
+**Merging deploys nothing.** Linking in production is still done by a person.
+
+**Two tickets can't merge the same GPO.** Parts of a backup are binary, so a Git merge
+would produce something nobody tested. If `main` has moved on since a copy was made,
+that copy is flagged and the change is redone on top of the newer version.
+
+Risks and controls:
+
+| Risk | Control |
+|---|---|
+| GPO backups show how security is configured | A private repo used only for this. The app refuses one it can read without signing in |
+| Old GPOs may hold recoverable passwords | Exports are scanned first, and a hit blocks the push |
+| A repo address that runs a command | Only `https://` and SSH addresses. Hooks, submodules and filters are off |
+| Bad files in the repo | Everything read from it goes through the same checks as an import |
+| Stored credentials | Git's own credential manager on the admin account. The app stores none |
+
 ## 7. How a run works
 
 1. **Preflight.** PowerShell version, modules, GroupPolicy worker, permissions, boundary GUIDs, no unfinished runs. One
@@ -524,7 +579,7 @@ window stays visible so startup errors are readable.
 
 Every task happens in the UI; the launcher is the only thing run by hand.
 
-Setup wizard, Workspaces, GPOs, Compare, Get ready for production, Build (pick source, preview, approve), Workspace detail
+Setup wizard, Workspaces, GPOs, Compare, Get ready for production, Approvals, Build (pick source, preview, approve), Workspace detail
 (tree with ORIGINAL and COPY markers, link and unlink, parity), Cleanup, Runs,
 Profiles.
 
@@ -536,8 +591,9 @@ Profiles.
 4. Build and Copy GPO
 5. Retire and Purge
 6. Real AD provider, checked in a lab domain
+7. Git approvals
 
-The real provider is last so that everything that decides *whether* to write is
+The real provider comes late so that everything that decides *whether* to write is
 tested before anything *can*.
 
 ## 11. Decisions
@@ -554,9 +610,12 @@ tested before anything *can*.
   links to production.
 - The profile defines the naming schema and no screen can override it. Each GPO
   stores only the values for its variables.
+- Git approvals are optional. When on, Get ready needs a merged pull request that
+  matches the GPO's content, and the profile comes from the repo.
 - One date format per profile, `yyyyMMdd` by default.
 - 14-day hold by default, never less than 1.
 
-Still to prove in a lab: which report sections the comparison can read,
+Still to prove in a lab: whether report hashes stay stable between exports,
+which report sections the comparison can read,
 `Copy-GPO -CopyAcl` with delegated rights, marker length
 and where it's writable, and the `runas` launch.

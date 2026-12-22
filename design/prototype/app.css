@@ -67,7 +67,7 @@ ul.checks{list-style:none;padding:0;margin:0 0 16px}
 ul.checks li{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}
 label{display:block;font-weight:600;margin:0 0 14px}
 label small{display:block;font-weight:400;color:var(--dim);font-size:14px}
-input,select{font:inherit;width:100%;min-height:44px;padding:8px 10px;margin-top:4px;border:1px solid var(--dim);border-radius:6px;background:var(--bg);color:var(--ink)}
+input,select,textarea{font:inherit;width:100%;min-height:44px;padding:8px 10px;margin-top:4px;border:1px solid var(--dim);border-radius:6px;background:var(--bg);color:var(--ink)}
 label.tick{display:flex;gap:10px;align-items:start;font-weight:400}
 label.tick input{width:20px;min-height:20px;flex:none;margin-top:2px}
 input[aria-invalid=true]{border:2px solid var(--bad)}
@@ -102,3 +102,5 @@ main ol:not(.steps) li{margin-bottom:6px;max-width:75ch}
 main>.half+.head{margin-top:34px}
 fieldset.names{max-height:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:0 16px;align-items:end}
 fieldset.names label{margin-bottom:8px}
+textarea{font:14px/1.4 "Cascadia Mono",Consolas,monospace;resize:vertical}
+ul.wide2 li{grid-template-columns:minmax(0,150px) minmax(0,1fr)}

@@ -181,8 +181,20 @@ risky case, since `2025` could be a date or a product version, so the tool point
 out and asks the admin to check. Two GPOs can't end up with the same name. A production
 name already in use blocks Get ready until `{Name}` is changed.
 
-The schema is only as shared as the profile. A company should keep one profile on a
-read-only share, so an admin can't loosen the schema in their own copy.
+### Sharing a profile
+
+One person sets up the profile and exports it. Everyone else imports the file on their
+own machine. An import is checked field by field, shows what differs from the current
+profile, and isn't used until it's saved. Unknown fields are refused. The boundary's
+GUID is checked against the live domain before the profile can be used.
+
+Nothing stops an admin from editing their own copy, so the schema is a team agreement,
+not a lock. The tool makes a mismatch visible instead:
+
+- Every profile shows a fingerprint of its contents. Matching fingerprints mean
+  matching profiles.
+- Every workspace and GPO copy records the fingerprint it was made with. The tool
+  points out any that were made with a different one.
 
 ### Tokens
 
@@ -212,9 +224,7 @@ patterns run with a timeout so a bad regex can't hang the app. The whole list is
 defined once in Core and used by the naming code, validation and the screen.
 
 A profile is validated in two passes: the JSON shape, then the live domain. Each
-plan records the profile's hash, so editing the profile invalidates open plans. A
-company can put one profile on a read-only share while each admin runs their own
-copy of the tool.
+plan records the profile's hash, so editing the profile invalidates open plans.
 
 First run is a wizard in the UI: detect the domain, choose a boundary, pick a strategy, set
 naming, then preview the result for a real OU. The preview writes nothing.
@@ -534,7 +544,8 @@ tested before anything *can*.
 
 - PowerShell 7.6 or later.
 - The tool never moves objects. Links change only on test OUs.
-- Profiles are managed in the UI and can be exported and shared.
+- Profiles are managed in the UI, exported by one person and imported on each machine.
+  Fingerprints show when two don't match.
 - Windows handles sign-in. There is no user management in the app.
 - Ownership is a marker in AD, so any admin with the rights can clean up. Run logs
   stay local to each admin.

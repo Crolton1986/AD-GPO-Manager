@@ -88,12 +88,53 @@ const seed = () => {
       { at: +day(-6), what: 'Build', target: 'admin1 / CHG0041822', result: 'Verified', steps: ['Created 6 OUs', 'Linked 10 production GPOs', 'Set Block Inheritance on TeamB', 'Compared effective policy with production: match'] },
       { at: +day(-7), what: 'Build', target: 'admin1 / CHG0041799', result: 'Rolled back', steps: ['Created 2 OUs', 'Linking "C-Workstation Security-2025" failed: access denied', 'Removed the 2 OUs this run created', 'Read the parent OU back: nothing left behind'] },
     ],
-    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Scope}-{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
+    profile: { version: 1, name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Scope}-{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
       tokens: [{ name: 'Site', type: 'fixed', value: 'HQ' }, { name: 'Team', type: 'list', value: 'Desktop, Server' }], ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
     page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
   };
 };
 S = seed();
+
+// A short fingerprint so two people can tell if their profiles match. The real app uses SHA-256.
+const print = p => { const { version, ...x } = p; let n = 2166136261; const t = JSON.stringify(x, (k, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v); for (let i = 0; i < t.length; i++) n = Math.imul(n ^ t.charCodeAt(i), 16777619); return (n >>> 0).toString(16).padStart(8, '0'); };
+S.ws.forEach(w => w.print = w.by === 'EXAMPLE\\admin2' ? '7c1e90ab' : print(S.profile));
+// An imported file must have exactly the fields a profile has, with the right types.
+const shapeError = x => {
+  const want = S.profile;
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return 'This isn’t a profile.';
+  const extra = Object.keys(x).find(k => !(k in want)), gone = Object.keys(want).find(k => !(k in x));
+  if (extra) return 'It has a field this tool doesn’t know: ' + extra + '.';
+  if (gone) return 'It’s missing a field: ' + gone + '.';
+  const off = Object.keys(want).find(k => typeof x[k] !== typeof want[k] || Array.isArray(x[k]) !== Array.isArray(want[k]));
+  if (off) return 'The value of ' + off + ' is the wrong type.';
+  if (!['mirror', 'sibling'].includes(x.strategy)) return 'It uses a layout this tool doesn’t know.';
+  if (!x.scope || ['computer', 'user', 'both'].some(k => typeof x.scope[k] !== 'string')) return 'The scope labels are wrong.';
+  const names = new Set(TOKENS.map(t => t.name.toLowerCase()));
+  for (const t of x.tokens) { if (!t || !/^[A-Za-z]\w{0,19}$/.test(t.name) || !Object.hasOwn(KINDS, t.type) || typeof t.value !== 'string' || names.has(t.name.toLowerCase())) return 'One of its tokens isn’t valid.';
+    if (t.type !== 'ask' && !(t.type === 'list' ? items(t).length && items(t).every(safe) : safe(t.value))) return 'The value of {' + t.name + '} isn’t valid.'; names.add(t.name.toLowerCase()); }
+  return '';
+};
+const LABELS = { name: 'Profile name', boundary: 'Test boundary', strategy: 'Layout', path: 'Area name', perTicket: 'OU for each ticket', gpo: 'Test GPO name', prodGpo: 'Production GPO name', dateFormat: 'Date format', scope: 'Scope labels', tokens: 'Custom tokens', ticket: 'Ticket format', deny: 'Never clone from', hold: 'Hold period', group: 'Admin group', version: 'Version' };
+const text = v => typeof v === 'object' ? Array.isArray(v) ? v.map(t => '{' + t.name + '}' + (t.type === 'ask' ? '' : ' = ' + t.value)).join('; ') || 'None' : Object.values(v).join(', ') : String(v);
+const importProfile = () => {
+  let got = null; const out = h('div', { role: 'status' }), ok = btn('Load for review', () => { S.draft = got; close(); draw(); toast('Loaded. Check it, then save.'); }, 'main', { disabled: true });
+  const read = t => { got = null; let x, e = ''; try { x = JSON.parse(t); e = shapeError(x); } catch { e = 'This isn’t a valid profile file.'; }
+    if (!t.trim()) { out.replaceChildren(); ok.disabled = true; return; }
+    if (e) out.replaceChildren(h('p.note.bad', null, e));
+    else { got = x; const d = Object.keys(LABELS).filter(k => k !== 'version' && JSON.stringify(x[k]) !== JSON.stringify(S.profile[k]));
+      out.replaceChildren(h('h2', null, d.length ? 'What’s different from yours' : 'This matches the profile you have'), h('ul.checks.wide2', null, d.map(k => h('li', null, h('strong', null, LABELS[k]), h('span', null, h('span.dim', null, text(S.profile[k])), ' → ', text(x[k])))))); }
+    ok.disabled = !got; };
+  const box = h('textarea', { id: 'ptext', rows: 5, spellcheck: 'false', oninput: e => read(e.target.value) });
+  $('#dlg').replaceChildren(h('h2', null, 'Import a profile'), h('label', null, 'Profile file', h('input', { id: 'pfile', type: 'file', accept: '.json', onchange: async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 1e5) { box.value = ''; out.replaceChildren(h('p.note.bad', null, 'That file is too big to be a profile.')); got = null; ok.disabled = true; return; } box.value = await f.text(); read(box.value); } })),
+    h('label', null, 'Or paste it here', box), out, h('div.row', null, btn('Cancel', close), ok));
+  $('#dlg').showModal();
+};
+const exportProfile = () => {
+  const t = JSON.stringify(S.profile, null, 2);
+  $('#dlg').replaceChildren(h('h2', null, 'Export this profile'), h('p', null, 'Send this to your team to import. The real app saves it as a file.'), h('label', null, 'Profile', h('textarea', { id: 'pout', rows: 12, readonly: true, value: t })),
+    h('p.small', null, 'Fingerprint: ', h('code', null, print(S.profile))), h('div.row', null, btn('Close', close), btn('Copy', () => navigator.clipboard.writeText(t).then(() => toast('Copied.'), () => { $('#pout').select(); toast('Press Ctrl+C to copy.'); }), 'main')));
+  $('#dlg').showModal();
+};
 
 const ws = () => S.ws.find(w => w.id === S.open);
 const base = w => { if (w.base) return w.base; const [a, t] = w.name.split(' / '); return (t ? 'OU=' + t + ',' : '') + 'OU=' + a + ',' + S.profile.boundary; };
@@ -350,7 +391,7 @@ const views = {
         ['Warning', '“Mapped Drives” targets a production OU by name in its preferences. That setting won’t apply in the test OU.']].filter(c => c[0] === 'Pass' || ous.some(o => o.id === 'sales')).map(([k, t]) => h('li', null, h('span', null, tag(k, k === 'Pass' ? 'test' : 'prod')), h('span', null, t)))),
       h('div.row', null, btn('Back', () => { b.step = 1; draw(); }), btn('Approve and build ' + count(ous.length, 'OU'), () => {
         const id = 'w' + Date.now();
-        S.ws.unshift({ id, name, source: b.source, by: ME, state: 'Active', built: Date.now(), ous, base: root });
+        S.ws.unshift({ id, name, source: b.source, by: ME, state: 'Active', built: Date.now(), ous, base: root, print: print(S.profile) });
         log('Build', name, ['Created ' + count(ous.length, 'OU'), 'Linked ' + count(links, 'production GPO'), 'Read everything back and compared: match']);
         b.step = 3; b.id = id; b.made = [ous.length, links]; draw();
       }, 'main'))];
@@ -383,6 +424,7 @@ const views = {
     return [
       h('div.head', null, h('div', null, h('h1', null, w.name), h('div.row.small', null, state(w), h('span.dim', null, 'Built from ' + PROD.find(x => x.id === w.source).name + ' by ' + (w.by === ME ? 'you' : w.by) + ', ' + fmt(w.built)))),
         btn('Clean up', () => go('cleanup', { open: w.id }))),
+      w.print !== print(S.profile) && h('p.note.prod', null, 'This was built with an older or different profile (' + w.print + '). Yours is ' + print(S.profile) + ', so names here may not follow your schema.'),
       !live && h('p.note', null, 'This workspace is retired. Its links are off and can’t be changed. Undo the retire from Cleanup to use it again.'),
       h('div.split', null,
         h('div.pane', null, h('h2', null, 'Test OUs and their GPOs'), tree(w.ous, { names: true, sel: o.id, pick: id => { S.sel = id; draw(); } })),
@@ -435,7 +477,7 @@ const views = {
   profile: () => {
     // Unsaved edits live in S.draft, so they survive a look at another screen.
     const p = S.draft ||= clone(S.profile), out = h('div.pane.test');
-    const save = btn('Save profile', () => { S.profile = clone(p); S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
+    const save = btn('Save profile', () => { S.profile = { ...clone(p), version: Math.max(p.version, S.profile.version) + 1 }; S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
     const discard = btn('Discard changes', () => { S.draft = null; draw(); });
     const FIELDS = { path: 'Area name', gpo: 'Test GPO name', prodGpo: 'Production GPO name' };
     const usable = f => [...TOKENS.filter(t => t.use.includes(f)), ...p.tokens].map(t => t.name);
@@ -490,8 +532,8 @@ const views = {
     const fillChips = c => { const k = c.dataset.f; c.replaceChildren(...usable(k).map(n => btn('{' + n + '}', () => { const e = $('#p-' + k), at = e.selectionStart ?? e.value.length; e.setRangeText('{' + n + '}', at, e.selectionEnd ?? at, 'end'); p[k] = e.value; e.focus(); show(); }, '', { 'aria-label': 'Insert ' + n + ' into ' + FIELDS[k] }))); };
     const field = (label, k, hint, type = 'text') => h('label', null, label, hint && h('small', null, hint), h('input', { id: 'p-' + k, type, min: type === 'number' && 1, value: p[k], autocomplete: 'off', oninput: e => { p[k] = type === 'number' ? +e.target.value : e.target.value; show(); } }));
     show(); setTimeout(chips);
-    return [h('div.head', null, h('div', null, h('h1', null, 'Profile'), h('p.dim', null, 'How your company lays out and names test OUs. The safety rules aren’t here because they can’t be changed.')),
-      h('div.row', null, btn('Import', () => toast('The real app loads a shared profile file and checks it first.')), btn('Export', () => toast('The real app saves this profile as a file to share.')))),
+    return [h('div.head', null, h('div', null, h('h1', null, 'Profile'), h('p.dim', null, 'How your company lays out and names test OUs. The safety rules aren’t here because they can’t be changed.'), h('p.small', null, 'Fingerprint ', h('code', null, print(S.profile)), '. If a teammate’s fingerprint is different, so is their profile.')),
+      h('div.row', null, btn('Import', importProfile), btn('Export', exportProfile))),
       h('div.half', null, h('div', null,
         field('Profile name', 'name'), field('Test boundary', 'boundary', 'The tool can’t write anywhere outside this OU'),
         h('label', null, 'Layout', h('select', { id: 'p-strategy', onchange: e => { p.strategy = e.target.value; show(); } }, [['mirror', 'Mirror production under the test boundary'], ['sibling', 'Test OU next to production']].map(([v, t]) => h('option', { value: v, selected: p.strategy === v }, t)))),

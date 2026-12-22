@@ -27,6 +27,7 @@ repository.
 | Boundary | An OU registered as a place the tool may write. Pinned by objectGUID as well as DN |
 | Workspace | One test environment: the OUs, links and GPO copies built from one production source |
 | Source | The production OU a workspace was built from. Always read-only |
+| Change | One ticket and every GPO copy made for it. A workspace can hold several |
 | Marker | A short tag the tool writes in AD on each object it creates. It's how any admin's copy of the tool recognizes that object |
 | Run log | The local record of what this admin's copy of the tool did. Useful history, never proof of ownership |
 | Plan | An ordered list of exact changes, built without writing anything |
@@ -130,7 +131,7 @@ What the UI saves looks like this:
     "maxOUs": 200
   },
   "naming": {
-    "gpoCopy": "TEST-{SourceName}-{Date:yyyyMMdd}",
+    "gpoCopy": "TEST-{Ticket}-{SourceName}",
     "scope": { "computer": "C", "user": "U", "both": "CU" }
   },
   "ticket": { "requiredFor": ["build", "copyGpo", "cleanup"], "pattern": "^CHG\\d{7}$" },
@@ -172,7 +173,32 @@ link's order and flags so it can be put back.
 
 Update goes through the same plan, approval and verification as create and delete.
 
-## 7. How a change happens
+### Working on several GPOs at once
+
+A **change** is one ticket plus the GPO copies made for it. The ticket is in each
+copy's marker, so the tool can group copies whoever made them.
+
+| Situation | How it works |
+|---|---|
+| Several GPOs, one ticket | Pick them all and copy them in one approved run. They're linked, switched and tracked together |
+| Several tickets, tested together | Put them in one workspace. Each copy keeps its own ticket |
+| Several tickets, tested apart | Build a workspace for each. Every workspace needs its own test computer, since a computer sits in only one OU |
+| Two tickets changing the same GPO | Allowed, because the ticket is in the copy's name. The tool warns both ways. In one OU the second copy starts off, and switching to one turns the other off. If both are turned on, the higher link wins any setting they share |
+
+Any copy, or a whole change, can be switched back to the original and forward again.
+That shows which GPO caused a result without deleting anything.
+
+The tool records the original's version when it's copied. If production changes
+later, the copy is flagged "Original changed since", because promoting it as is would
+undo that newer edit.
+
+A finished change can be retired and purged by itself, with the same checks and hold
+as a workspace, while the rest of the workspace stays in use.
+
+The GPOs screen lists changes in progress, then every GPO attached to a test OU and
+where. A workspace shows the GPOs under each OU, and what the selected OU inherits.
+
+## 7. How a run works
 
 1. **Preflight.** PowerShell version, modules, GroupPolicy worker, permissions, boundary GUIDs, no unfinished runs. One
    domain controller is picked and used for the whole run, so replication lag
@@ -384,7 +410,7 @@ window stays visible so startup errors are readable.
 
 Every task happens in the UI; the launcher is the only thing run by hand.
 
-Setup wizard, Workspaces, Build (pick source, preview, approve), Workspace detail
+Setup wizard, Workspaces, GPOs, Build (pick source, preview, approve), Workspace detail
 (tree with ORIGINAL and COPY markers, link and unlink, parity), Cleanup, Runs,
 Profiles.
 

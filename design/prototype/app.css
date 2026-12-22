@@ -88,3 +88,9 @@ dialog .row:last-child{justify-content:flex-end;margin-top:18px}
   .stack td{display:grid;grid-template-columns:8em minmax(0,1fr);border:0;padding:3px 0}
   .stack td::before{content:attr(data-l);color:var(--dim);font-size:14px}
 }
+fieldset{border:1px solid var(--line);border-radius:6px;padding:10px 14px;margin:0 0 14px;max-height:230px;overflow:auto}
+fieldset label.tick{margin:0 0 8px}legend{font-weight:600;padding:0 4px}
+.change{margin-bottom:16px}.change .head{margin-bottom:0;align-items:center}.change h2{margin:0}
+.change tr:last-child td{border:0}
+.gpos{font-size:14px;padding-bottom:6px}.gpos .prod{color:var(--prod)}.gpos .copy{color:var(--test);font-weight:600}.gpos .offlink{color:var(--dim);font-weight:400}
+ul.wide li{grid-template-columns:minmax(0,1fr) auto}

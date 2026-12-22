@@ -50,10 +50,14 @@ const dnOf = (list, i, base) => {
 };
 const day = n => { const d = new Date(); d.setDate(d.getDate() + n); return d; };
 const fmt = d => new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-const FORMATS = ['yyyyMMdd', 'yyyy-MM-dd', 'MMddyyyy', 'yyMMdd'];
-const stampDate = (d = new Date(), f = S?.profile.dateFormat || FORMATS[0]) => f.replace('yyyy', d.getFullYear()).replace('yy', String(d.getFullYear()).slice(2)).replace('MM', String(d.getMonth() + 1).padStart(2, '0')).replace('dd', String(d.getDate()).padStart(2, '0'));
-// The plain name inside a dated production name. The real app reads it using the profile's own format.
-const plain = n => n.replace(/-(\d{4}-\d{2}-\d{2}|\d{8}|\d{6})$/, '');
+// Date formats use the .NET letters PowerShell uses. Anything else but - _ . and space is refused.
+const PRESETS = ['yyyyMMdd', 'yyyy-MM-dd', 'MMddyyyy', 'ddMMyyyy', 'dd-MMM-yyyy', 'yyMMdd', 'yyyy.MM'];
+const DATE_PART = /yyyy|yy|MMMM|MMM|MM|dd/g;
+const stampDate = (d = new Date(), f = S?.profile.dateFormat || PRESETS[0]) => f.replace(DATE_PART, k => ({ yyyy: d.getFullYear(), yy: String(d.getFullYear()).slice(2), MMMM: d.toLocaleString('en-US', { month: 'long' }), MMM: d.toLocaleString('en-US', { month: 'short' }), MM: String(d.getMonth() + 1).padStart(2, '0'), dd: String(d.getDate()).padStart(2, '0') })[k]);
+const dateOk = f => /yy/.test(f) && /^[-_. ]*$/.test(f.replace(DATE_PART, ''));
+const datePattern = f => f.replace(/[.]/g, '\\.').replace(DATE_PART, k => k === 'MMMM' || k === 'MMM' ? '[A-Za-z]+' : '\\d{' + k.length + '}');
+// A GPO name without its date: today's format first, then the common ones older GPOs may use.
+const plain = n => { for (const f of [S?.profile.dateFormat, ...PRESETS]) { if (!f || !dateOk(f)) continue; const m = n.replace(new RegExp('[-_ ]' + datePattern(f) + '$'), ''); if (m !== n) return m; } return n; };
 
 let S;
 const seed = () => {
@@ -76,8 +80,9 @@ const seed = () => {
       { at: +day(-6), what: 'Build', target: 'admin1 / CHG0041822', result: 'Verified', steps: ['Created 6 OUs', 'Linked 10 production GPOs', 'Set Block Inheritance on TeamB', 'Compared effective policy with production: match'] },
       { at: +day(-7), what: 'Build', target: 'admin1 / CHG0041799', result: 'Rolled back', steps: ['Created 2 OUs', 'Linking "Workstation Defaults" failed: access denied', 'Removed the 2 OUs this run created', 'Read the parent OU back: nothing left behind'] },
     ],
-    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Name}-{Date}', dateFormat: 'yyyyMMdd', ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
-    page: 'workspaces', open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
+    profile: { name: 'Example profile', boundary: 'OU=Test,' + DOMAIN, strategy: 'mirror', path: '{Username}', perTicket: true, gpo: 'TEST-{Ticket}-{Name}-{Date}', prodGpo: '{Name}-{Date}', dateFormat: 'yyyyMMdd', scope: { computer: 'C', user: 'U', both: 'CU' },
+      tokens: [{ name: 'Site', type: 'fixed', value: 'HQ' }, { name: 'Team', type: 'list', value: 'Desktop, Server' }], ticket: '^CHG\\d{7}$', deny: 'OU=Tier0,OU=Company,' + DOMAIN, hold: 14, group: 'EXAMPLE\\GPO Test Admins' },
+    page: 'workspaces', vals: {}, open: 'w1', sel: 'sales', build: { step: 1, source: 'sales', ticket: 'CHG0042007' },
   };
 };
 S = seed();
@@ -134,7 +139,32 @@ const link = (text, fn) => h('a.link', { href: '#', onclick: e => { e.preventDef
 // A change is one ticket and every GPO copy made for it, wherever they're linked.
 const active = () => S.ws.filter(w => w.state === 'Active');
 const places = (test, list = S.ws) => list.flatMap(w => w.ous.flatMap(o => o.links.filter(test).map(l => ({ w, o, l }))));
-const fill = (t, src, ticket) => t.replace('{Scope}', 'CU').replace('{Name}', plain(src)).replace('{Date}', stampDate()).replace('{Username}', 'admin1').replace('{Ticket}', ticket || '(ticket)');
+// The one place tokens are defined. Built-ins get their value from the app; custom ones from the profile.
+const TOKENS = [
+  { name: 'Ticket', from: 'Typed when you build or copy', use: ['path', 'gpo', 'prodGpo'] },
+  { name: 'Name', from: 'The original GPO’s name, without its date', use: ['gpo', 'prodGpo'] },
+  { name: 'Date', from: 'Today, in the date format set above', use: ['path', 'gpo', 'prodGpo'] },
+  { name: 'Scope', from: 'Which halves of the GPO are enabled, using the labels set above', use: ['gpo', 'prodGpo'] },
+  { name: 'Username', from: 'The admin account that’s signed in', use: ['path', 'gpo', 'prodGpo'] },
+  { name: 'SourceOU', from: 'The production OU you build from', use: ['path'] },
+];
+const KINDS = { fixed: 'Always the same text', list: 'Pick from a list each time', ask: 'Type it each time' };
+const items = t => t.value.split(',').map(x => x.trim()).filter(Boolean);
+const safe = v => /^[\w .-]+$/.test(v) && v.trim() === v;
+const custom = (k, p = S.profile) => p.tokens.find(t => t.name === k);
+const tokenValue = (k, c = {}, p = S.profile) => {
+  const t = custom(k, p);
+  if (t) return t.type === 'fixed' ? t.value : S.vals[k] || (t.type === 'list' ? items(t)[0] : c.sample ? 'typed text' : '(' + k + ')');
+  return { Ticket: c.ticket || '(ticket)', Name: c.src && plain(c.src), Date: stampDate(new Date(), p.dateFormat), Scope: p.scope.both, Username: 'admin1', SourceOU: c.ou }[k];
+};
+const expand = (t, c, p) => t.replace(/\{(\w+)\}/g, (m, k) => tokenValue(k, c, p) ?? m);
+const fill = (t, src, ticket) => expand(t, { src, ticket });
+// Custom tokens a pattern needs from the person right now.
+const asked = t => [...new Set([...t.matchAll(/\{(\w+)\}/g)].map(m => m[1]))].map(k => custom(k)).filter(x => x && x.type !== 'fixed');
+const askedOk = t => asked(t).every(x => x.type === 'list' || safe(S.vals[x.name] || ''));
+const askFields = (t, then) => asked(t).map(x => h('label', null, x.name, h('small', null, 'Used in the name'), x.type === 'list'
+  ? h('select', { id: 'v-' + x.name, onchange: e => { S.vals[x.name] = e.target.value; then(); } }, items(x).map(v => h('option', { value: v, selected: S.vals[x.name] === v }, v)))
+  : h('input', { id: 'v-' + x.name, value: S.vals[x.name] || '', autocomplete: 'off', oninput: e => { S.vals[x.name] = e.target.value.trim(); then(); } })));
 const copyName = (src, t) => fill(S.profile.gpo, src, t);
 const taken = n => places(l => l.name === n).length || S.ws.some(w => w.loose?.some(x => x.name === n));
 const clash = (n, t) => taken(copyName(n, t)) || places(l => l.src === n && l.ticket === t).length;
@@ -148,9 +178,9 @@ const copyGpos = (w, start = []) => {
   let t = (w.name.split(' / ')[1]) || '';
   const at = n => places(l => l.kind === 'prod' && l.name === n, [w]);
   approve({ title: 'Make test copies', label: 'Approve and copy',
-    valid: () => chosen.size && ticketOk(t) && ![...chosen].some(n => clash(n, t)),
+    valid: () => chosen.size && ticketOk(t) && askedOk(S.profile.gpo) && ![...chosen].some(n => clash(n, t)),
     fields: ck => h('div', null,
-      h('label', null, 'Ticket', h('small', null, 'Copies with the same ticket are tracked as one change'), h('input', { id: 'cticket', value: t, autocomplete: 'off', oninput: e => { t = e.target.value.trim(); ck(); } })),
+      h('label', null, 'Ticket', h('small', null, 'Copies with the same ticket are tracked as one change'), h('input', { id: 'cticket', value: t, autocomplete: 'off', oninput: e => { t = e.target.value.trim(); ck(); } })), askFields(S.profile.gpo, ck),
       h('fieldset', null, h('legend', null, 'GPOs to copy'), names.map(n => h('label.tick', null, h('input', { type: 'checkbox', checked: chosen.has(n), onchange: e => { e.target.checked ? chosen.add(n) : chosen.delete(n); ck(); } }), h('span', null, n, h('small', null, 'On ' + at(n).map(p => p.o.name).join(', '))))))),
     changes: () => chosen.size ? [...[...chosen].map(n => ['Create', copyName(n, t)]), ['Link', 'Each copy just above its original'], ['Turn off', 'The original’s link on these test OUs. Production isn’t touched.']] : [['Nothing', 'Pick at least one GPO']],
     warn: () => [...chosen].flatMap(n => {
@@ -217,13 +247,13 @@ const views = {
       changes: [['Back up', old], ['Rename', old + ' to ' + name], ['Comment', l.ticket + ', replaces ' + l.src], ['Links', 'Not changed, in test or production']],
       run: () => { each(old, x => { x.testName = old; x.name = name; x.ready = Date.now(); }); S.gpo = name; log('Make ready', w.name, ['Backed up the GPO', 'Renamed "' + old + '" to "' + name + '"', 'Marked it as handed over', 'Read the GPO back: match']); toast('Renamed and verified.'); } }); }, 'main');
     const target = () => fill(S.profile.prodGpo, nm, l.ticket);
-    const show = () => { const n = target(), used = !!taken(n) || PROD.some(o => o.links.some(x => x.name === n)), clean = nm.trim() && !/[\\/:*?"<>|]/.test(nm);
+    const show = () => { const n = target(), used = !!taken(n) || PROD.some(o => o.links.some(x => x.name === n)), clean = nm.trim() && !/[\\/:*?"<>|]/.test(nm) && askedOk(S.profile.prodGpo);
       out.replaceChildren(h('div.pane.test', null, h('p.small', null, 'Test name'), h('p.dn', null, l.name), h('p.small', null, 'Production name'), h('p.dn.big', null, n), h('p.small', null, 'The date is today, the day it’s made ready.')),
         h('ul.checks', null, [[!used, used ? 'A GPO with this name already exists' : 'No other GPO has this name'], [clean, clean ? 'The name follows your company format' : 'The name is empty or has characters that aren’t allowed'], [true, 'Security filtering and WMI filter match the original'], [true, 'The AD and SYSVOL versions match'], [seen, 'You reviewed the differences'], [ack, l.stale ? 'Production changed after you copied it' : 'Production hasn’t changed since you copied it']].map(([ok, t]) => h('li', null, h('span', null, tag(ok ? 'Pass' : 'To do', ok ? 'test' : 'prod')), h('span', null, t)))));
       yes.disabled = used || !clean || !seen || !ack; };
     show();
     return [h('h1', null, 'Get ready for production'), h('p.dim', null, 'Renames the copy to your production format and gives you the steps. Linking it is up to you, in GPMC.'),
-      h('div.half', null, h('div', null, h('label', null, 'Name', h('small', null, 'The date and other parts come from the profile'), h('input', { id: 'rname', value: nm, autocomplete: 'off', oninput: e => { nm = e.target.value; show(); } })),
+      h('div.half', null, h('div', null, h('label', null, 'Name', h('small', null, 'The date and other parts come from the profile'), h('input', { id: 'rname', value: nm, autocomplete: 'off', oninput: e => { nm = e.target.value; show(); } })), askFields(S.profile.prodGpo, () => show()),
         h('label.tick', null, h('input', { type: 'checkbox', id: 'seen', onchange: e => { seen = e.target.checked; show(); } }), h('span', null, 'I reviewed the differences. ', link('Compare', () => go('compare')))),
         l.stale && h('label.tick', null, h('input', { type: 'checkbox', id: 'ack', onchange: e => { ack = e.target.checked; show(); } }), h('span', null, 'I added the newer production edit to this copy, or it’s fine to drop it.')),
         h('div.row', null, btn('Cancel', () => go('gpos')), yes)), out)];
@@ -266,22 +296,22 @@ const views = {
     const b = S.build, src = PROD.find(o => o.id === b.source), at = PROD.indexOf(src), sib = S.profile.strategy === 'sibling' && at > 0;
     const ous = sib ? pick(b.source).filter(o => o.d >= src.d).map(o => ({ ...o, d: o.d - src.d })) : pick(b.source);
     const links = ous.reduce((n, o) => n + o.links.length, 0), p = S.profile;
-    const area = p.path.replace('{Username}', 'admin1').replace('{Team}', 'Desktop'), name = area + (p.perTicket ? ' / ' + b.ticket : '');
+    const areaNow = () => expand(p.path, { ticket: b.ticket, ou: src.name }), area = areaNow(), name = area + (p.perTicket ? ' / ' + b.ticket : '');
     const root = (p.perTicket ? 'OU=' + b.ticket + ',' : '') + 'OU=' + area + ',' + (sib ? 'OU=Test,' + dnOf(PROD, parentOf(PROD, at), DOMAIN) : p.boundary);
     const steps = h('ol.steps', null, ['Choose source', 'Review', 'Result'].map((t, i) => h('li', { 'aria-current': b.step === i + 1 && 'step' }, t)));
     if (b.step === 1) {
       const next = btn('Preview changes', () => { b.step = 2; draw(); }, 'main', { disabled: !ticketOk(b.ticket) || S.ws.some(w => w.name === name) });
       const msg = h('p.small', { role: 'status' });
       const check = () => {
-        const nm = area + (p.perTicket ? ' / ' + b.ticket : ''), dup = S.ws.some(w => w.name === nm);
-        next.disabled = !ticketOk(b.ticket) || dup;
+        const nm = areaNow() + (p.perTicket ? ' / ' + b.ticket : ''), dup = S.ws.some(w => w.name === nm);
+        next.disabled = !ticketOk(b.ticket) || dup || !askedOk(p.path);
         msg.textContent = !ticketOk(b.ticket) ? 'That doesn’t match your company’s ticket format.' : dup ? 'A workspace with this name already exists.' : '';
         t.setAttribute('aria-invalid', String(next.disabled));
       };
       const t = h('input', { id: 'ticket', value: b.ticket, autocomplete: 'off', oninput: e => { b.ticket = e.target.value.trim(); check(); } });
       check();
       return [h('h1', null, 'Build a workspace'), steps, h('div.split', null,
-        h('div', null, h('label', null, 'Ticket', t), msg, h('p', null, 'Selected: ', h('strong', null, src.name), '. You’ll get ' + count(ous.length, 'OU') + ' and ' + count(links, 'GPO link') + '. No users or computers are copied.'), next),
+        h('div', null, h('label', null, 'Ticket', t), askFields(p.path, check), msg, h('p', null, 'Selected: ', h('strong', null, src.name), '. You’ll get ' + count(ous.length, 'OU') + ' and ' + count(links, 'GPO link') + '. No users or computers are copied.'), next),
         h('div.pane', null, h('h2', null, 'Production OUs ', tag('Read only', 'prod')), tree(PROD, { sel: b.source, pick: id => { b.source = id; draw(); } })))];
     }
     if (b.step === 2) return [h('h1', null, 'Review before anything is written'), steps,
@@ -376,43 +406,77 @@ const views = {
       h('details', null, h('summary', null, count(r.steps.length, 'step')), h('ol', null, r.steps.map(s => h('li', null, s))))]))],
 
   profile: () => {
-    const p = clone(S.profile), out = h('div.pane.test'), save = btn('Save profile', () => { S.profile = p; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
+    // Unsaved edits live in S.draft, so they survive a look at another screen.
+    const p = S.draft ||= clone(S.profile), out = h('div.pane.test');
+    const save = btn('Save profile', () => { S.profile = clone(p); S.draft = null; S.build.step = 1; toast('Saved as a new version. Existing workspaces keep theirs.'); draw(); }, 'main');
+    const discard = btn('Discard changes', () => { S.draft = null; draw(); });
+    const FIELDS = { path: 'Area name', gpo: 'Test copy name', prodGpo: 'Production name' };
+    const usable = f => [...TOKENS.filter(t => t.use.includes(f)), ...p.tokens].map(t => t.name);
+    const usedIn = k => Object.keys(FIELDS).filter(f => p[f].includes('{' + k + '}')).map(f => FIELDS[f]);
     const errs = h('p.small', { role: 'status' });
     const show = () => {
       const bad = [];
       if (!/^OU=.+,DC=.+/i.test(p.boundary)) bad.push('The boundary has to be an OU, never the whole domain.');
       if (/^OU=Domain Controllers,/i.test(p.boundary)) bad.push('Domain Controllers can’t be a boundary.');
-      for (const [f, ok] of [['path', ['Username', 'Team']], ['gpo', ['Scope', 'Name', 'Date', 'Username', 'Ticket']], ['prodGpo', ['Scope', 'Name', 'Date']]])
-        for (const m of p[f].matchAll(/\{(.*?)\}/g)) if (!ok.includes(m[1])) bad.push('Unknown token {' + m[1] + '}.');
+      for (const f in FIELDS) {
+        for (const m of p[f].matchAll(/\{(.*?)\}/g)) if (!usable(f).includes(m[1])) bad.push(FIELDS[f] + ': {' + m[1] + '} ' + (TOKENS.some(t => t.name === m[1]) ? 'can’t be used here.' : 'isn’t defined. Add it under Tokens.'));
+        if (!p[f].trim() || /[{}\\/:*?"<>|,=+;#]/.test(p[f].replace(/\{\w+\}/g, ''))) bad.push(FIELDS[f] + ' is empty or has characters that aren’t allowed.');
+      }
+      if (!dateOk(p.dateFormat)) bad.push('The date format needs a year, and can only use yyyy, yy, MMMM, MMM, MM, dd and - _ . or spaces.');
+      if (!Object.values(p.scope).every(safe)) bad.push('Every scope label needs text.');
       if (!p.gpo.includes('{Name}') || !p.prodGpo.includes('{Name}')) bad.push('Both GPO names need {Name}.');
       try { new RegExp(p.ticket); } catch { bad.push('The ticket format isn’t valid.'); }
       if (!(p.hold >= 1)) bad.push('The hold period can’t be less than 1 day.');
       if (!p.name.trim()) bad.push('Give the profile a name.');
-      errs.textContent = bad.join(' '); save.disabled = !!bad.length;
-      const ous = pick('sales'), area = p.path.replace('{Username}', 'admin1').replace('{Team}', 'Desktop');
+      errs.textContent = bad.join(' '); const same = JSON.stringify(p) === JSON.stringify(S.profile); save.disabled = !!bad.length || same; discard.disabled = same;
+      tokens();
+      const ous = pick('sales'), area = expand(p.path, sample, p);
       const top = (p.perTicket ? 'OU=CHG0042007,' : '') + 'OU=' + area;
       const sib = p.strategy === 'sibling';
       out.replaceChildren(h('h2', null, 'What this produces'), h('p', null, 'Building from Sales would create:'),
         h('p.dn', null, sib ? top + ',OU=Test,OU=Office,OU=Workstations,OU=Company,' + DOMAIN : top + ',' + p.boundary),
         tree(sib ? ous.slice(3).map(o => ({ ...o, d: o.d - 3 })) : ous),
         h('p.small', null, sib ? 'Policy from Office and above is inherited from production. Register one boundary for each branch.' : 'The OUs above Sales are rebuilt with their links, so policy matches.'),
-        h('h2', null, 'GPO names, if done today'), ...['gpo', 'prodGpo'].map((k, i) => { const d = stampDate(new Date(), p.dateFormat); return [h('p.small', null, i ? 'Production' : 'Test copy'), h('p.dn', null, p[k].replace('{Scope}', 'CU').replace('{Name}', 'Sales Desktop').replace('{Date}', d).replace('{Username}', 'admin1').replace('{Ticket}', 'CHG0042007'))]; }).flat());
+        h('h2', null, 'GPO names, if done today'), ...['gpo', 'prodGpo'].flatMap((k, i) => [h('p.small', null, i ? 'Production' : 'Test copy'), h('p.dn', null, expand(p[k], sample, p))]));
     };
+    const sample = { ticket: 'CHG0042007', src: 'Sales Desktop', ou: 'Sales', sample: true };
+    const list = h('div');
+    const edit = t => {
+      const n = t ? { ...t } : { name: '', type: 'fixed', value: '' }, err = h('p.small', { role: 'status' }), box = h('div');
+      const ok = btn(t ? 'Update token' : 'Add token', () => { if (t) Object.assign(t, n); else p.tokens.push(n); close(); show(); chips(); }, 'main');
+      const check = () => { const e = !/^[A-Za-z]\w{0,19}$/.test(n.name) ? 'Use letters and numbers for the name, starting with a letter.' : !t && [...TOKENS, ...p.tokens].some(x => x.name.toLowerCase() === n.name.toLowerCase()) ? 'That token already exists.' : n.type !== 'ask' && !(n.type === 'list' ? items(n).length && items(n).every(safe) : safe(n.value)) ? 'Enter a value using letters, numbers, spaces, - _ or .' : ''; err.textContent = e; ok.disabled = !!e; };
+      const value = () => { box.replaceChildren(n.type === 'ask' ? h('p.small.dim', null, 'Whoever builds or copies types this in.') : h('label', null, n.type === 'list' ? 'Choices' : 'Text', n.type === 'list' && h('small', null, 'Separate them with commas'), h('input', { id: 'tvalue', value: n.value, autocomplete: 'off', oninput: e => { n.value = e.target.value; check(); } }))); check(); };
+      value();
+      $('#dlg').replaceChildren(h('h2', null, t ? 'Edit {' + t.name + '}' : 'Add a token'),
+        !t ? h('label', null, 'Name', h('small', null, 'Without the braces, such as Region'), h('input', { id: 'tname', autocomplete: 'off', oninput: e => { n.name = e.target.value.trim(); check(); } })) : '',
+        h('label', null, 'Where the value comes from', h('select', { id: 'ttype', onchange: e => { n.type = e.target.value; value(); } }, Object.entries(KINDS).map(([k, v]) => h('option', { value: k, selected: n.type === k }, v)))),
+        box, err, h('div.row', null, btn('Cancel', close), ok));
+      $('#dlg').showModal();
+    };
+    function tokens() {
+      list.replaceChildren(table(['Token', 'Where the value comes from', 'Example', ''], [...TOKENS.map(t => [h('code', null, '{' + t.name + '}'), t.from, tokenValue(t.name, sample, p), tag('Built in', 'off')]),
+        ...p.tokens.map(t => { const u = usedIn(t.name); return [h('code', null, '{' + t.name + '}'), KINDS[t.type] + (t.type === 'list' ? ': ' + items(t).join(', ') : ''), tokenValue(t.name, sample, p),
+          h('div.row', null, btn('Edit', () => edit(t)), btn('Remove', () => { p.tokens.splice(p.tokens.indexOf(t), 1); show(); chips(); }, '', { disabled: u.length > 0, title: u.length > 0 && 'Used in ' + u.join(', ') }), u.length > 0 && h('span.small.dim', null, 'In use'))]; })]));
+    }
+    const pattern = (k, hint) => { const chip = h('div.row.chips', { 'data-f': k }); return h('div.pat', null, field(FIELDS[k], k, hint), chip); };
+    const chips = () => document.querySelectorAll('.chips').forEach(fillChips);
+    const fillChips = c => { const k = c.dataset.f; c.replaceChildren(...usable(k).map(n => btn('{' + n + '}', () => { const e = $('#p-' + k), at = e.selectionStart ?? e.value.length; e.setRangeText('{' + n + '}', at, e.selectionEnd ?? at, 'end'); p[k] = e.value; e.focus(); show(); }, '', { 'aria-label': 'Insert ' + n + ' into ' + FIELDS[k] }))); };
     const field = (label, k, hint, type = 'text') => h('label', null, label, hint && h('small', null, hint), h('input', { id: 'p-' + k, type, min: type === 'number' && 1, value: p[k], autocomplete: 'off', oninput: e => { p[k] = type === 'number' ? +e.target.value : e.target.value; show(); } }));
-    show();
+    show(); setTimeout(chips);
     return [h('div.head', null, h('div', null, h('h1', null, 'Profile'), h('p.dim', null, 'How your company lays out and names test OUs. The safety rules aren’t here because they can’t be changed.')),
       h('div.row', null, btn('Import', () => toast('The real app loads a shared profile file and checks it first.')), btn('Export', () => toast('The real app saves this profile as a file to share.')))),
       h('div.half', null, h('div', null,
         field('Profile name', 'name'), field('Test boundary', 'boundary', 'The tool can’t write anywhere outside this OU'),
         h('label', null, 'Layout', h('select', { id: 'p-strategy', onchange: e => { p.strategy = e.target.value; show(); } }, [['mirror', 'Mirror production under the test boundary'], ['sibling', 'Test OU next to production']].map(([v, t]) => h('option', { value: v, selected: p.strategy === v }, t)))),
-        field('Area name', 'path', 'Tokens: {Username}, {Team}'),
+        pattern('path', 'Click a token to insert it, or type your own text around it'),
         h('label.tick', null, h('input', { type: 'checkbox', id: 'p-tick', checked: p.perTicket, onchange: e => { p.perTicket = e.target.checked; show(); } }), h('span', null, 'Put each ticket in its own OU')),
-        field('Test copy name', 'gpo', 'Tokens: {Ticket}, {Name}, {Date}, {Scope}, {Username}. {Date} is the day the copy is made.'),
-        field('Production name', 'prodGpo', 'Tokens: {Name}, {Date}, {Scope}. {Date} is the day it’s made ready. {Scope} is C, U or CU.'),
-        h('label', null, 'Date format', h('small', null, 'Used for every {Date}, in test and production'), h('select', { id: 'p-dateFormat', onchange: e => { p.dateFormat = e.target.value; show(); } }, FORMATS.map(f => h('option', { value: f, selected: p.dateFormat === f }, f + ' (' + stampDate(new Date(), f) + ')')))),
+        pattern('gpo', 'Include {Ticket} so two changes can copy the same GPO'), pattern('prodGpo', 'Used when a copy is made ready for production'),
+        h('label', null, 'Date format', h('small', null, 'Used for every {Date}. Pick one or type your own: yyyy or yy, MM, MMM or MMMM, dd.'), h('input', { id: 'p-dateFormat', list: 'dates', value: p.dateFormat, autocomplete: 'off', oninput: e => { p.dateFormat = e.target.value; show(); } }), h('datalist', { id: 'dates' }, PRESETS.map(f => h('option', { value: f }, stampDate(new Date(), f))))),
+        h('fieldset', null, h('legend', null, 'Labels for {Scope}'), h('div.three', null, [['computer', 'Computer only'], ['user', 'User only'], ['both', 'Both']].map(([k, t]) => h('label', null, t, h('input', { id: 'p-scope-' + k, value: p.scope[k], autocomplete: 'off', oninput: e => { p.scope[k] = e.target.value; show(); } }))))),
         field('Ticket format', 'ticket', 'A regular expression'),
         field('Never clone from', 'deny'), field('Admin group with rights on GPO copies', 'group', 'Lets a teammate clean up copies you made'), field('Hold period, in days', 'hold', 'Between retire and purge', 'number'),
-        errs, save), out)];
+        errs, h('div.row', null, save, discard)), out),
+      h('div.head', null, h('div', null, h('h2', null, 'Tokens'), h('p.dim', null, 'Everything you can use in braces, and where each value comes from. Add your own for anything your company needs.')), btn('Add a token', () => edit())), list];
   },
 };
 

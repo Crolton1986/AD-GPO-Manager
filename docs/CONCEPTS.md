@@ -135,6 +135,10 @@ What the UI saves looks like this:
     "gpoCopy": "TEST-{Ticket}-{Name}-{Date}",
     "gpoProduction": "{Name}-{Date}",
     "dateFormat": "yyyyMMdd",
+    "tokens": [
+      { "name": "Site", "type": "fixed", "value": "HQ" },
+      { "name": "Team", "type": "list", "value": ["Desktop", "Server"] }
+    ],
     "scope": { "computer": "C", "user": "U", "both": "CU" }
   },
   "ticket": { "requiredFor": ["build", "copyGpo", "cleanup"], "pattern": "^CHG\\d{7}$" },
@@ -149,9 +153,32 @@ the copy was made; in a production name it's the day the GPO was made ready. `{N
 is the original's name with the date and scope prefix removed, so dates don't pile
 up. `{Scope}` is C, U or CU, from which halves of the GPO are enabled.
 
-Naming tokens come from a fixed list. Unknown tokens fail validation, values are
-DN-escaped, and ticket patterns run with a timeout so a bad regex can't hang the
-app.
+### Tokens
+
+The Profile screen lists every token, where its value comes from and what it looks
+like today. Nobody should have to guess or read code. Each name field shows the
+tokens it accepts as buttons that insert them.
+
+| Kind | Tokens | Value |
+|---|---|---|
+| Built in | `{Ticket}` `{Name}` `{Date}` `{Scope}` `{Username}` `{SourceOU}` | Worked out by the app |
+| Custom, fixed | Such as `{Site}` | Always the same text |
+| Custom, list | Such as `{Team}` | Picked from the company's list when building or copying |
+| Custom, typed | Anything | Typed when building or copying |
+
+Companies can define any number of custom tokens. If a name uses one that needs an
+answer, the Build, Copy and Get ready screens ask for it. A token in use can't be
+removed, and one that isn't defined blocks saving.
+
+The date format is free text using PowerShell's own letters: `yyyy`, `yy`, `MMMM`,
+`MMM`, `MM` and `dd`, with `-`, `_`, `.` or spaces between. It must include a year. The
+labels for `{Scope}` can be changed too. When reading the date off an existing GPO
+name, the tool tries the current format, then common older ones.
+
+What stays fixed is that tokens are only ever text. They can't run a command or read
+from AD. Values are limited to safe characters, OU names are DN-escaped, and ticket
+patterns run with a timeout so a bad regex can't hang the app. The whole list is
+defined once in Core and used by the naming code, validation and the screen.
 
 A profile is validated in two passes: the JSON shape, then the live domain. Each
 plan records the profile's hash, so editing the profile invalidates open plans. A

@@ -100,3 +100,5 @@ main ol:not(.steps) li{margin-bottom:6px;max-width:75ch}
 .pat{margin-bottom:18px}.pat label{margin-bottom:6px}.chips{gap:6px}.chips button{min-height:34px;padding:3px 9px;font:14px "Cascadia Mono",Consolas,monospace}
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:end}.three label{margin:0;font-weight:400;font-size:14px}
 main>.half+.head{margin-top:34px}
+fieldset.names{max-height:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:0 16px;align-items:end}
+fieldset.names label{margin-bottom:8px}

@@ -133,7 +133,7 @@ What the UI saves looks like this:
   },
   "naming": {
     "gpoCopy": "TEST-{Ticket}-{Name}-{Date}",
-    "gpoProduction": "{Name}-{Date}",
+    "gpoProduction": { "startFrom": "original", "format": "{Scope}-{Name}-{Date}" },
     "dateFormat": "yyyyMMdd",
     "tokens": [
       { "name": "Site", "type": "fixed", "value": "HQ" },
@@ -149,9 +149,32 @@ What the UI saves looks like this:
 
 Every `{Date}` uses the profile's one date format, in test and production names
 alike. With `yyyyMMdd`, December 22, 2026 is `20261222`. In a test name it's the day
-the copy was made; in a production name it's the day the GPO was made ready. `{Name}`
-is the original's name with the date and scope prefix removed, so dates don't pile
-up. `{Scope}` is C, U or CU, from which halves of the GPO are enabled.
+the copy was made; in a production name it's the day the GPO was made ready.
+`{Scope}` is C, U or CU, from which halves of the GPO are enabled.
+
+### Names belong to each GPO
+
+One company-wide pattern can't name every GPO, so the profile only suggests. Each copy
+stores two values of its own, in its marker, where any admin's copy of the tool can
+read them:
+
+- **Name** is what `{Name}` means for this GPO.
+- **Production name** is the format this GPO will use when it's made ready. It can mix
+  tokens and plain text, or be plain text only.
+
+Both are filled in when the GPO is copied and can be changed then, later, or at the
+Get ready step. By default the production name keeps the original's prefix and swaps
+in the new date. A profile can suggest the company format instead.
+
+| Original | Name | Production name, on December 22, 2026 |
+|---|---|---|
+| `CU-Web Browser-20250602` | Web Browser | `CU-Web Browser-20261222` |
+| `C-Workstation Security-2025` | Workstation Security | `C-Workstation Security-20261222` |
+
+Splitting an existing name into prefix, name and date is a guess. A bare year is the
+risky case, since `2025` could be a date or a product version, so the tool points it
+out and asks the admin to check. Two GPOs can't end up with the same name, and a
+production name already in use blocks Get ready until someone changes it.
 
 ### Tokens
 
@@ -255,10 +278,10 @@ and says so. It never reports a match it couldn't check.
 The tool prepares a GPO for production but never links it there.
 
 Before it can be made ready: the differences have been reviewed, any newer production
-edit has been dealt with, the new name is free and fits the format, filtering matches
+edit has been dealt with, the new name is free and valid, filtering matches
 the original, and the AD and SYSVOL versions agree.
 
-The run backs up the copy, renames it to the production format, removes any cleanup
+The run backs up the copy, gives it the production name stored on that GPO, removes any cleanup
 group added to its permissions, and puts the ticket and the name of the GPO it
 replaces in the Comment. The marker changes to "handed over". It's the same GPO, so
 what was tested is exactly what goes live.
@@ -510,6 +533,7 @@ tested before anything *can*.
 - `mirror` and `sibling` layouts ship first, `flatten` later.
 - Copies are compared with production, then renamed and handed off. The tool never
   links to production.
+- Each GPO keeps its own name and production name. The profile only suggests them.
 - One date format per profile, `yyyyMMdd` by default.
 - 14-day hold by default, never less than 1.
 
